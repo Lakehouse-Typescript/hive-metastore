@@ -1,0 +1,56 @@
+{
+  "name": "hive-metastore",
+  "version": "0.1.0",
+  "description": "A TypeScript Apache Hive metastore service and Thrift client.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    "./errors": {
+      "types": "./dist/error-catalog.d.ts",
+      "default": "./dist/error-catalog.js"
+    },
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "hive-metastore": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "idl",
+    "docs",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "lint": "npm run lint:errors",
+    "lint:errors": "node scripts/check-error-contracts.mjs",
+    "build": "tsc -p tsconfig.json && node -e \"require('node:fs').chmodSync('dist/cli.js', 0o755)\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "test:postgres": "npm run build && node scripts/test-postgres.mjs",
+    "test:java": "npm run build && node scripts/test-java.mjs",
+    "test:reference": "npm run build && node scripts/test-reference.mjs",
+    "test:webhdfs": "npm run build && node scripts/test-webhdfs.mjs",
+    "generate": "node scripts/generate.mjs",
+    "start": "node dist/cli.js"
+  },
+  "dependencies": {
+    "pg": "^8.16.3"
+  },
+  "devDependencies": {
+    "@babel/parser": ">=7.29.21",
+    "@types/node": "^22.18.0",
+    "@types/pg": "^8.15.5",
+    "thrift": "^0.25.0",
+    "typescript": "^5.9.3"
+  }
+}

@@ -80,7 +80,7 @@ The Thrift `set_ugi` identity is session metadata. Use the verified TLS or SASL 
 
 ~~~ts
 import { readFile } from 'node:fs/promises';
-import { createMetastoreServer } from './dist/index.js';
+import { createMetastoreServer } from 'hive-metastore';
 
 const server = await createMetastoreServer({
   postgres: process.env.HMS_POSTGRES_URL!,
@@ -132,7 +132,7 @@ For programmatic use, create a `WebHdfsWarehouseFileIO` and pass it as `fileIO`.
 
 ~~~ts
 import { readFile } from 'node:fs/promises';
-import { createMetastoreServer, WebHdfsWarehouseFileIO } from './dist/index.js';
+import { createMetastoreServer, WebHdfsWarehouseFileIO } from 'hive-metastore';
 
 const warehouse = 'hdfs://nameservice/warehouse';
 const fileIO = new WebHdfsWarehouseFileIO({
@@ -161,7 +161,7 @@ The TypeScript client accepts TLS connection options and SASL PLAIN credentials.
 
 ~~~ts
 import { readFile } from 'node:fs/promises';
-import { MetastoreClient } from './dist/index.js';
+import { MetastoreClient } from 'hive-metastore';
 
 const client = new MetastoreClient({
   host: 'hms.example',

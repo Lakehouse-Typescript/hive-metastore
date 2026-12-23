@@ -10,9 +10,8 @@ A TypeScript Hive metastore server and typed Thrift client. The service uses the
 Use Node.js 22.15 or newer.
 
 ~~~sh
-npm ci
-npm run build
-npm start -- serve --sqlite ./metastore.sqlite --warehouse ./warehouse
+npm install hive-metastore
+npx hive-metastore serve --sqlite ./metastore.sqlite --warehouse ./warehouse
 ~~~
 
 The server listens on `127.0.0.1:9083`. Hive clients can use the standard Thrift endpoint `thrift://127.0.0.1:9083`.
@@ -21,7 +20,7 @@ For a shared deployment, use PostgreSQL.
 
 ~~~sh
 HMS_POSTGRES_URL='postgresql://user:password@localhost/metastore' \
-  npm start -- serve --warehouse ./warehouse
+  npx hive-metastore serve --warehouse ./warehouse
 ~~~
 
 The service creates and versions its metadata tables on startup. SQLite uses the local filesystem. PostgreSQL supports multiple service instances sharing one metadata store.
@@ -29,7 +28,7 @@ The service creates and versions its metadata tables on startup. SQLite uses the
 ## TypeScript client
 
 ~~~ts
-import { MetastoreClient } from './dist/index.js';
+import { MetastoreClient } from 'hive-metastore';
 
 const client = new MetastoreClient({
   host: '127.0.0.1',
@@ -60,7 +59,7 @@ The generated interfaces cover the Hive service and its data structures. Thrift 
 ## Embedded server
 
 ~~~ts
-import { createMetastoreServer } from './dist/index.js';
+import { createMetastoreServer } from 'hive-metastore';
 
 const server = await createMetastoreServer({
   sqlitePath: './metastore.sqlite',

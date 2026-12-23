@@ -1,8 +1,23 @@
 {
   "name": "hive-metastore",
   "version": "0.1.0",
-  "description": "A TypeScript Apache Hive metastore service and Thrift client.",
+  "description": "TypeScript Hive Metastore server and typed Thrift client.",
   "license": "Apache-2.0",
+  "keywords": [
+    "apache-hive",
+    "hive",
+    "hive-metastore",
+    "thrift",
+    "typescript"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Lakehouse-Typescript/hive-metastore.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/hive-metastore#readme",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/hive-metastore/issues"
+  },
   "type": "module",
   "engines": {
     "node": ">=22.15"

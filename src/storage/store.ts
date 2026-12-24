@@ -1,4 +1,4 @@
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import pg from 'pg';
 import { decodeStored, encodeStored } from './codec.js';
 
@@ -20,6 +20,10 @@ export interface StoredObject<T> {
 export interface MetadataTransaction {
   get<T>(key: ObjectKey): Promise<T | undefined>;
   list<T>(scope: ObjectScope): Promise<Array<StoredObject<T>>>;
+  /** Lists keys without reading their values. */
+  listKeys?(scope: ObjectScope): Promise<ObjectKey[]>;
+  /** Reads many objects that share a scope. The result can be in any order. */
+  getMany?<T>(scope: Omit<ObjectKey, 'key'>, keys: string[]): Promise<Array<StoredObject<T>>>;
   listAfter?<T>(scope: Omit<ObjectKey, 'key'>, after: string, limit: number): Promise<Array<StoredObject<T>>>;
   put(key: ObjectKey, value: unknown): Promise<void>;
   delete(scope: ObjectScope): Promise<number>;
@@ -87,6 +91,28 @@ class Transaction implements MetadataTransaction {
       ' ORDER BY kind, catalog_name, database_name, table_name, object_key', filter.values,
     );
     return result.rows.map(row => ({ key: toKey(row), value: decodeStored<T>(row.payload as string) }));
+  }
+
+  async listKeys(scope: ObjectScope): Promise<ObjectKey[]> {
+    const filter = where(scope);
+    const result = await this.query(
+      'SELECT kind, catalog_name, database_name, table_name, object_key FROM hms_objects' + filter.sql +
+      ' ORDER BY kind, catalog_name, database_name, table_name, object_key', filter.values,
+    );
+    return result.rows.map(toKey);
+  }
+
+  async getMany<T>(scope: Omit<ObjectKey, 'key'>, keys: string[]): Promise<Array<StoredObject<T>>> {
+    const filter = where(scope), rows: Array<StoredObject<T>> = [];
+    for (let start = 0; start < keys.length; start += 500) {
+      const batch = keys.slice(start, start + 500);
+      const result = await this.query(
+        'SELECT * FROM hms_objects' + filter.sql + ' AND object_key IN (' + batch.map(() => '?').join(', ') + ')',
+        [...filter.values, ...batch],
+      );
+      for (const row of result.rows) rows.push({ key: toKey(row), value: decodeStored<T>(row.payload as string) });
+    }
+    return rows;
   }
 
   async listAfter<T>(
@@ -161,6 +187,7 @@ const schema = [
     ' table_name TEXT NOT NULL, object_key TEXT NOT NULL, payload TEXT NOT NULL,' +
     ' PRIMARY KEY (kind, catalog_name, database_name, table_name, object_key))',
   'CREATE INDEX IF NOT EXISTS hms_objects_scope ON hms_objects (catalog_name, database_name, table_name, kind)',
+  'CREATE INDEX IF NOT EXISTS hms_objects_key ON hms_objects (kind, object_key)',
   'CREATE TABLE IF NOT EXISTS hms_sequences (name TEXT PRIMARY KEY, value BIGINT NOT NULL)',
   'CREATE TABLE IF NOT EXISTS hms_schema_version (version INTEGER PRIMARY KEY)',
 ];
@@ -195,6 +222,7 @@ async function retrySQLiteBusy<T>(action: () => T): Promise<T> {
 export class SQLiteMetadataStore implements MetadataStore {
   private readonly database: DatabaseSync;
   private readonly mutex = new Mutex();
+  private readonly statements = new Map<string, StatementSync>();
   private readonly ready: Promise<void>;
   private closed = false;
 
@@ -229,7 +257,11 @@ export class SQLiteMetadataStore implements MetadataStore {
       if (this.closed) throw new Error('Metadata store is closed');
       await retrySQLiteBusy(() => this.database.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN'));
       const query: Query = async (sql, parameters = []) => {
-        const statement = this.database.prepare(sql);
+        let statement = this.statements.get(sql);
+        if (!statement) {
+          statement = this.database.prepare(sql);
+          this.statements.set(sql, statement);
+        }
         if (/^SELECT\b/i.test(sql)) {
           return { rows: statement.all(...parameters) as Row[], changes: 0 };
         }
@@ -264,12 +296,31 @@ export class PostgreSQLMetadataStore implements MetadataStore {
 
   constructor(config: string | pg.PoolConfig) {
     this.pool = new pg.Pool(typeof config === 'string' ? { connectionString: config } : config);
+    // An idle connection reports a database restart here. The pool replaces it on the next request.
+    this.pool.on('error', () => {});
     this.ready = this.initialize();
+    this.ready.catch(() => {});
+  }
+
+  /** Runs work on one connection, and discards the connection when it no longer works. */
+  private async connected<T>(action: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+    const client = await this.pool.connect();
+    let failure: Error | undefined;
+    const onError = (error: Error): void => { failure = error; };
+    client.on('error', onError);
+    try { return await action(client); }
+    catch (error) {
+      try { await client.query('ROLLBACK'); }
+      catch (rollback) { failure ??= rollback instanceof Error ? rollback : new Error(String(rollback)); }
+      throw error;
+    } finally {
+      client.off('error', onError);
+      client.release(failure);
+    }
   }
 
   private async initialize(): Promise<void> {
-    const client = await this.pool.connect();
-    try {
+    await this.connected(async client => {
       await client.query('BEGIN');
       await client.query('SELECT pg_advisory_xact_lock(724139220127::bigint)');
       for (const sql of schema) await client.query(sql);
@@ -279,16 +330,12 @@ export class PostgreSQLMetadataStore implements MetadataStore {
       }
       await client.query('INSERT INTO hms_schema_version (version) VALUES (1) ON CONFLICT DO NOTHING');
       await client.query('COMMIT');
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally { client.release(); }
+    });
   }
 
   async transaction<T>(write: boolean, action: (tx: MetadataTransaction) => Promise<T>): Promise<T> {
     await this.ready;
-    const client = await this.pool.connect();
-    try {
+    return this.connected(async client => {
       await client.query(write ? 'BEGIN' : 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
       // Serialize writes across service instances, including sequence allocation and cascades.
       if (write) await client.query('SELECT pg_advisory_xact_lock(724139220127::bigint)');
@@ -301,10 +348,7 @@ export class PostgreSQLMetadataStore implements MetadataStore {
       const result = await action(new Transaction(query, write));
       await client.query('COMMIT');
       return result;
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally { client.release(); }
+    });
   }
 
   async close(): Promise<void> {

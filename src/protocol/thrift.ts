@@ -15,7 +15,7 @@ export interface ProtocolLimits {
 }
 
 export const defaultProtocolLimits: ProtocolLimits = {
-  maxMessageBytes: 16 * 1024 * 1024,
+  maxMessageBytes: 100 * 1024 * 1024,
   maxCollectionSize: 1_000_000,
   maxDepth: 64,
 };
@@ -65,6 +65,29 @@ function fromCompact(type: number): number {
   return result;
 }
 
+type Layout = { sorted: FieldDefinition[]; byId: Map<number, FieldDefinition>; defaults: FieldDefinition[] };
+const layouts = new WeakMap<FieldDefinition[], Layout>();
+
+function layout(definitions: FieldDefinition[]): Layout {
+  let result = layouts.get(definitions);
+  if (!result) {
+    result = {
+      sorted: [...definitions].sort((a, b) => a.id - b.id),
+      byId: new Map(definitions.map(field => [field.id, field])),
+      defaults: definitions.filter(field => field.default !== undefined),
+    };
+    layouts.set(definitions, result);
+  }
+  return result;
+}
+
+const omitted = new WeakMap<object, Set<string>>();
+
+/** Whether the sender left out an optional field that the reader then set to its default value. */
+export function wasOmitted(value: object, field: string): boolean {
+  return omitted.get(value)?.has(field) ?? false;
+}
+
 function zigzag(value: bigint): bigint {
   return value < 0n ? -value * 2n - 1n : value * 2n;
 }
@@ -82,29 +105,47 @@ class Reader {
     readonly limits: ProtocolLimits,
   ) {}
 
-  take(size: number): Buffer {
-    if (!Number.isSafeInteger(size) || size < 0 || this.offset + size > this.limits.maxMessageBytes) {
+  /** Moves past the next bytes and returns their start. */
+  private advance(size: number): number {
+    const start = this.offset, end = start + size;
+    if (!Number.isSafeInteger(size) || size < 0 || end > this.limits.maxMessageBytes) {
       throw new ProtocolError('Invalid or oversized Thrift value');
     }
-    if (this.offset + size > this.data.length) throw new NeedMoreData();
-    const result = this.data.subarray(this.offset, this.offset + size);
-    this.offset += size;
-    return result;
+    if (end > this.data.length) throw new NeedMoreData();
+    this.offset = end;
+    return start;
   }
 
-  byte(): number { return this.take(1).readUInt8(); }
-  signedByte(): number { return this.take(1).readInt8(); }
-  short(): number { return this.take(2).readInt16BE(); }
-  int(): number { return this.take(4).readInt32BE(); }
+  take(size: number): Buffer {
+    const start = this.advance(size);
+    return this.data.subarray(start, start + size);
+  }
 
-  varint(bits: 32 | 64): bigint {
+  byte(): number { return this.data[this.advance(1)]!; }
+  signedByte(): number { return this.data.readInt8(this.advance(1)); }
+  short(): number { return this.data.readInt16BE(this.advance(2)); }
+  int(): number { return this.data.readInt32BE(this.advance(4)); }
+
+  varint32(): number {
+    let result = 0;
+    for (let shift = 0; shift < 35; shift += 7) {
+      const byte = this.byte();
+      result += (byte & 0x7f) * 2 ** shift;
+      if (byte < 0x80) {
+        if (result > 0xffffffff) throw new ProtocolError('Thrift varint overflow');
+        return result;
+      }
+    }
+    throw new ProtocolError('Thrift varint overflow');
+  }
+
+  private varint64(): bigint {
     let result = 0n;
-    const bytes = bits === 32 ? 5 : 10;
-    for (let i = 0; i < bytes; i++) {
+    for (let i = 0; i < 10; i++) {
       const byte = this.byte();
       result |= BigInt(byte & 0x7f) << BigInt(i * 7);
-      if ((byte & 0x80) === 0) {
-        if (result >= (1n << BigInt(bits))) throw new ProtocolError('Thrift varint overflow');
+      if (byte < 0x80) {
+        if (result >= 1n << 64n) throw new ProtocolError('Thrift varint overflow');
         return result;
       }
     }
@@ -113,9 +154,8 @@ class Reader {
 
   number(bits: 16 | 32 | 64): number | bigint {
     if (this.compact) {
-      const value = unzigzag(this.varint(bits === 64 ? 64 : 32));
-      if (bits === 64) return value;
-      const number = Number(value);
+      if (bits === 64) return unzigzag(this.varint64());
+      const value = this.varint32(), number = value % 2 ? -(value + 1) / 2 : value / 2;
       if (bits === 16 && (number < -32768 || number > 32767)) {
         throw new ProtocolError('Thrift short overflow');
       }
@@ -123,18 +163,21 @@ class Reader {
     }
     if (bits === 16) return this.short();
     if (bits === 32) return this.int();
-    return this.take(8).readBigInt64BE();
+    return this.data.readBigInt64BE(this.advance(8));
   }
 
   length(): number {
-    const size = this.compact ? Number(this.varint(32)) : this.int();
+    const size = this.compact ? this.varint32() : this.int();
     if (size < 0 || size > this.limits.maxMessageBytes) {
       throw new ProtocolError('Invalid Thrift byte length');
     }
     return size;
   }
 
-  string(): string { return this.take(this.length()).toString('utf8'); }
+  string(): string {
+    const size = this.length(), start = this.advance(size);
+    return this.data.toString('utf8', start, start + size);
+  }
 
   collectionSize(size: number): number {
     if (size < 0 || size > this.limits.maxCollectionSize) {
@@ -145,7 +188,7 @@ class Reader {
 
   fields(definitions: FieldDefinition[] | undefined, depth = 0): StructValue {
     if (depth > this.limits.maxDepth) throw new ProtocolError('Thrift nesting is too deep');
-    const result: StructValue = {};
+    const result: StructValue = {}, known = definitions && layout(definitions);
     let previous = 0;
     for (;;) {
       let wire: number;
@@ -166,14 +209,17 @@ class Reader {
         if (wire === 0) break;
         id = this.short();
       }
-      const field = definitions?.find(f => f.id === id);
+      const field = known?.byId.get(id);
       const type = field && wireType(field.type) === wire ? field.type : undefined;
       const value = this.value(wire, type, depth + 1, inlineBool);
       if (type && field) result[field.name] = value;
     }
-    if (definitions) {
-      for (const field of definitions) {
-        if (!(field.name in result) && field.default !== undefined) {
+    if (known) {
+      let missing: Set<string> | undefined;
+      for (const field of known.defaults) {
+        if (!Object.hasOwn(result, field.name)) {
+          if (!missing) omitted.set(result, missing = new Set());
+          missing.add(field.name);
           result[field.name] = field.type.kind === 'i64' && typeof field.default === 'number'
             ? BigInt(field.default) : field.default;
         }
@@ -197,9 +243,9 @@ class Reader {
       case 8: return this.number(32);
       case 10: return this.number(64);
       case 11: {
+        if (type && type.kind !== 'binary') return this.string();
         const bytes = this.take(this.length());
-        if (!type) return undefined;
-        return type.kind === 'binary' ? Buffer.from(bytes) : bytes.toString('utf8');
+        return type ? Buffer.from(bytes) : undefined;
       }
       case 12: return this.fields(type?.name ? structs[type.name] : undefined, depth);
       case 14:
@@ -210,7 +256,7 @@ class Reader {
           const header = this.byte();
           element = fromCompact(header & 0x0f);
           size = header >> 4;
-          if (size === 15) size = Number(this.varint(32));
+          if (size === 15) size = this.varint32();
         } else {
           element = this.byte();
           size = this.int();
@@ -230,7 +276,7 @@ class Reader {
         let value: number;
         let size: number;
         if (this.compact) {
-          size = this.collectionSize(Number(this.varint(32)));
+          size = this.collectionSize(this.varint32());
           if (size === 0) return type?.key?.kind === 'string' ? {} : new Map();
           const header = this.byte();
           key = fromCompact(header >> 4);
@@ -292,18 +338,34 @@ class Writer {
     this.buffer.set(value, offset);
   }
 
-  varint(value: bigint): void {
-    if (value < 0n) throw new ProtocolError('Negative unsigned Thrift varint');
-    while (value >= 0x80n) {
-      this.byte(Number(value & 0x7fn) | 0x80);
-      value >>= 7n;
+  varint(value: bigint | number): void {
+    if (value < 0) throw new ProtocolError('Negative unsigned Thrift varint');
+    if (typeof value === 'bigint') {
+      while (value >= 0x80n) {
+        this.byte(Number(value & 0x7fn) | 0x80);
+        value >>= 7n;
+      }
+      this.byte(Number(value));
+      return;
     }
-    this.byte(Number(value));
+    while (value >= 0x80) {
+      this.byte((value % 0x80) | 0x80);
+      value = Math.floor(value / 0x80);
+    }
+    this.byte(value);
   }
 
   number(value: unknown, bits: 16 | 32 | 64): void {
     if (typeof value !== 'bigint' && (typeof value !== 'number' || !Number.isSafeInteger(value))) {
       throw new ProtocolError('Expected an integer');
+    }
+    if (bits !== 64 && typeof value === 'number') {
+      const limit = 2 ** (bits - 1);
+      if (value < -limit || value >= limit) throw new ProtocolError('Thrift integer out of range');
+      if (this.compact) this.varint(value < 0 ? -value * 2 - 1 : value * 2);
+      else if (bits === 16) this.short(value);
+      else this.int(value);
+      return;
     }
     const n = BigInt(value);
     const limit = 1n << BigInt(bits - 1);
@@ -315,20 +377,21 @@ class Writer {
   }
 
   length(value: number): void {
-    if (this.compact) this.varint(BigInt(value));
+    if (this.compact) this.varint(value);
     else this.int(value);
   }
 
   string(value: string): void {
-    const bytes = Buffer.from(value, 'utf8');
-    this.length(bytes.length);
-    this.bytes(bytes);
+    const size = Buffer.byteLength(value, 'utf8');
+    this.length(size);
+    const offset = this.reserve(size);
+    this.buffer.write(value, offset, size, 'utf8');
   }
 
   fields(definitions: FieldDefinition[], value: StructValue, depth = 0): void {
     if (depth > this.limits.maxDepth) throw new ProtocolError('Thrift nesting is too deep');
     let previous = 0;
-    for (const field of [...definitions].sort((a, b) => a.id - b.id)) {
+    for (const field of layout(definitions).sorted) {
       const item = value[field.name];
       if (item === undefined || item === null) {
         if (field.required) throw new ProtocolError('Missing required field ' + field.name);
@@ -403,7 +466,7 @@ class Writer {
         if (this.compact) {
           const size = Math.min(values.length, 15);
           this.byte((size << 4) | compactType(wire));
-          if (size === 15) this.varint(BigInt(values.length));
+          if (size === 15) this.varint(values.length);
         } else {
           this.byte(wire);
           this.int(values.length);
@@ -420,7 +483,7 @@ class Writer {
         const key = wireType(type.key);
         const item = wireType(type.value);
         if (this.compact) {
-          this.varint(BigInt(entries.length));
+          this.varint(entries.length);
           if (entries.length) this.byte((compactType(key) << 4) | compactType(item));
         } else {
           this.byte(key);
@@ -454,7 +517,7 @@ export function encodeMessage(
   if (protocol === 'compact') {
     writer.byte(0x82);
     writer.byte(1 | (message.type << 5));
-    writer.varint(BigInt(message.sequence >>> 0));
+    writer.varint(message.sequence >>> 0);
     writer.string(message.name);
   } else {
     writer.int((0x80010000 | message.type) | 0);
@@ -480,7 +543,7 @@ export function decodeMessage(
     const version = reader.byte();
     if ((version & 0x1f) !== 1) throw new ProtocolError('Unsupported compact protocol version');
     type = version >> 5;
-    sequence = Number(reader.varint(32)) | 0;
+    sequence = reader.varint32() | 0;
     name = reader.string();
   } else {
     const version = reader.int();

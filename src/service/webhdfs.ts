@@ -1,6 +1,6 @@
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { childLocation, type WarehouseFileIO } from './warehouse.js';
+import { childLocation, splitLocation, type WarehouseFileIO } from './warehouse.js';
 
 export interface WebHdfsOptions {
   root: string;
@@ -19,17 +19,13 @@ function invalidLocation(): never {
 }
 
 function hdfsLocation(location: string): { scheme: string; authority: string; path: string } {
-  let url: URL;
-  try { url = new URL(location); } catch { return invalidLocation(); }
-  if (!['hdfs:', 'webhdfs:', 'swebhdfs:'].includes(url.protocol) || !url.host ||
-      url.username || url.password || url.search || url.hash) return invalidLocation();
-  let parts: string[];
-  try { parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent); }
-  catch { return invalidLocation(); }
-  if (parts.some(part => part === '.' || part === '..' || /[/\\\x00-\x1f\x7f]/.test(part))) {
+  const { scheme, authority, path } = splitLocation(location);
+  if (!['hdfs', 'webhdfs', 'swebhdfs'].includes(scheme) || !authority || /[@\s?#]/.test(authority)) return invalidLocation();
+  const parts = path.split('/').filter(Boolean);
+  if (parts.some(part => part === '.' || part === '..' || /[\\\x00-\x1f\x7f]/.test(part))) {
     return invalidLocation();
   }
-  return { scheme: url.protocol, authority: url.host.toLowerCase(), path: '/' + parts.join('/') };
+  return { scheme, authority: authority.toLowerCase(), path: '/' + parts.join('/') };
 }
 
 function origin(value: string, allowHttp: boolean): string {
@@ -73,6 +69,12 @@ export class WebHdfsWarehouseFileIO implements WarehouseFileIO {
         (!allowRoot && value.path === this.root.path)) return invalidLocation();
     return value.path;
   }
+
+  manages(location: string): boolean {
+    try { this.path(location, true); return true; } catch { return false; }
+  }
+
+  exists(location: string): Promise<boolean> { return this.existsAt(this.path(location, true)); }
 
   private async url(path: string, operation: string, parameters: Record<string, string> = {}): Promise<URL> {
     const url = new URL(this.endpoint + '/webhdfs/v1' + encodedPath(path));
@@ -173,7 +175,7 @@ export class WebHdfsWarehouseFileIO implements WarehouseFileIO {
     return value.boolean;
   }
 
-  private async exists(path: string): Promise<boolean> {
+  private async existsAt(path: string): Promise<boolean> {
     const response = await this.request(await this.url(path, 'GETFILESTATUS'), 'GET', 'GETFILESTATUS');
     if (response.status === 404) { await response.body?.cancel(); return false; }
     const value = await this.json(response, 'GETFILESTATUS');
@@ -187,7 +189,7 @@ export class WebHdfsWarehouseFileIO implements WarehouseFileIO {
 
   async delete(location: string): Promise<void> {
     const path = this.path(location, false);
-    if (!await this.boolean(path, 'DELETE', 'DELETE', { recursive: 'true' }) && await this.exists(path)) {
+    if (!await this.boolean(path, 'DELETE', 'DELETE', { recursive: 'true' }) && await this.existsAt(path)) {
       throw new Error('WebHDFS DELETE failed');
     }
   }
@@ -195,13 +197,13 @@ export class WebHdfsWarehouseFileIO implements WarehouseFileIO {
   async move(source: string, destination: string): Promise<void> {
     const from = this.path(source, false), to = this.path(destination, false);
     if (from === to) return;
-    const sourceExists = await this.exists(from), destinationExists = await this.exists(to);
+    const sourceExists = await this.existsAt(from), destinationExists = await this.existsAt(to);
     if (!sourceExists && destinationExists) return;
     if (!sourceExists || destinationExists) throw new Error('WebHDFS RENAME source or destination is invalid');
     const parent = to.slice(0, to.lastIndexOf('/')) || '/';
     if (!await this.boolean(parent, 'MKDIRS', 'PUT')) throw new Error('WebHDFS MKDIRS failed');
     if (!await this.boolean(from, 'RENAME', 'PUT', { destination: to }) &&
-        (await this.exists(from) || !await this.exists(to))) throw new Error('WebHDFS RENAME failed');
+        (await this.existsAt(from) || !await this.existsAt(to))) throw new Error('WebHDFS RENAME failed');
   }
 
   async truncateAcid(location: string, writeId: bigint): Promise<void> {

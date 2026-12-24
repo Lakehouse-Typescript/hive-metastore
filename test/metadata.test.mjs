@@ -277,7 +277,7 @@ test('roles, grants, constraints and schema registry', async t => {
   const granted = await c.call('get_privilege_set', ref, 'user06', []);
   assert.equal(granted.rolePrivileges.reader[0].privilege, 'SELECT');
   assert.deepEqual((await c.call('get_role_grants_for_principal', { principal_name: 'user06', principal_type: 1 }))
-    .principalGrants.map(g => g.roleName), ['reader']);
+    .principalGrants.map(g => g.roleName), ['reader', 'public']);
 
   await c.call('add_primary_key', { primaryKeyCols: [{
     table_db: 'analytics', table_name: 'events', column_name: 'id', key_seq: 1, pk_name: 'events_pk',

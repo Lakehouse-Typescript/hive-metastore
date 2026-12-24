@@ -1,10 +1,12 @@
 import type { StructValue } from '../protocol/schema-types.js';
 import type { ObjectKey } from '../storage/store.js';
-import { array, fail, integer, key, object, register, type Registry, type ServiceContext, text } from './common.js';
+import { array, fail, identifier, integer, key, object, register, type Registry, type ServiceContext, text } from './common.js';
 
 function schemaAddress(ctx: ServiceContext, name: StructValue): ObjectKey {
   const [catalog, db] = ctx.address(name.catName, name.dbName);
-  return key('schema', catalog, db, '', ctx.database(name.schemaName ?? name.name));
+  const schema = identifier(name.schemaName ?? name.name);
+  if (!schema) fail('InvalidObjectException', 'A schema name is required');
+  return key('schema', catalog, db, '', schema);
 }
 
 function versionAddress(ctx: ServiceContext, descriptor: StructValue): ObjectKey {
@@ -116,16 +118,18 @@ export function registerProcedures(registry: Registry): void {
     const database = request.dbName ? ctx.database(request.dbName) : undefined;
     const pkg = ctx.method.includes('package');
     const kind = pkg ? 'package' : 'procedure';
-    if (database) await ctx.requireDatabase(catalog, database);
     if (ctx.method === 'get_all_packages' || ctx.method === 'get_all_stored_procedures') {
       return (await ctx.tx.list<StructValue>({ kind, catalog, ...(database ? { database } : {}) }))
         .map(row => row.key.key).sort();
     }
     if (!database) fail('InvalidObjectException', 'A database name is required');
-    const name = ctx.database(pkg ? request.packageName : request.name ?? request.procName);
+    // Names of procedures and packages are case-sensitive.
+    const name = text(pkg ? request.packageName : request.name ?? request.procName);
+    if (!name) fail('InvalidObjectException', 'A ' + kind + ' name is required');
     const address = key(kind, catalog, database, '', name);
     const old = await ctx.tx.get<StructValue>(address);
     if (ctx.method === 'add_package' || ctx.method === 'create_stored_procedure') {
+      await ctx.requireDatabase(catalog, database);
       await ctx.tx.put(address, { ...request, catName: catalog, dbName: database, ...(pkg ? { packageName: name } : { name }) });
     } else if (ctx.method === 'drop_package' || ctx.method === 'drop_stored_procedure') {
       await ctx.tx.delete(address);

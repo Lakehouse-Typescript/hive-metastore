@@ -23,13 +23,42 @@ The Java interoperability suite compiles and runs Hive 3.1.3 and 4.1.0 generated
 | Scheduling | Scheduled queries, execution progress, and Quartz calendar expressions |
 | Events | Notification IDs, JSON event messages, and write notification logs |
 
+## Names, locations, and filters
+
+These rules were compared with a running Hive 4.1.0 metastore.
+
+| Subject | Behavior |
+| --- | --- |
+| Names | Table and database names can hold any printable ASCII character except a backslash. They are trimmed and lowercased. A table directory replaces special characters with their code, so `a/b` is stored in `a-47-b`. |
+| Locations | Stored as Hadoop paths, such as `file:/warehouse/analytics.db/day=a%2Fb`. Repeated slashes, trailing slashes, and `..` are resolved. A relative location is an error. |
+| Name patterns | `*` matches any text, `.` matches one character, and `\|` separates alternatives |
+| Partition filters | Comparisons in either order, `LIKE`, `BETWEEN`, `IN`, date and timestamp literals, and quoted column names |
+| Column types | Hive's type names are required in a table definition. Unknown types such as `json` are an error. |
+
+`LIKE` in a partition filter accepts SQL wildcards and the `.*` form that Spark sends.
+
+## Differences from Hive
+
+- Partition filters also accept `NOT`, `IS NULL`, `NOT IN`, and quoted numbers for numeric columns.
+- Changing a column to an incompatible type is allowed. Set `metastore.disallow.incompatible.col.type.changes` to `true` in the server configuration or with `setMetaConf` to refuse it as Hive does by default.
+- Truncating an external table requires `external.table.purge`. The Hive service leaves this check to its client.
+- A partition can be added without a storage descriptor and inherits the one of its table.
+- Regular expressions refuse nested character classes and `&&` inside a class.
+- A range that wraps around in a schedule, such as `22-2` hours, runs at every value of the range. Hive runs only at its first value.
+- Managed tables keep their type. Hive 4 rewrites some of them to external tables through its translation layer.
+- A commit is checked for write conflicts when the client does not send `exclWriteEnabled`, which clients from before Hive 4 never do. Hive 4 skips the check for them, and the later commit wins.
+- Changing several partitions writes one `ALTER_PARTITION` event for each, as Hive does when `metastore.alterPartitions.notification.v2.enabled` is `false`.
+- ACID writes appear in the general event log as `ACID_WRITE` as well as through `get_all_write_event_info`, and changes to catalogs are logged. Hive logs neither.
+
+Spark 4.1 with its Hive 2.3 client was checked against the service as well. It creates, loads, partitions, renames, repairs, and drops tables in the Parquet, ORC, and text formats.
+
 ## Integration points
 
 Hive deployments can extend the service for their storage and identity environment.
 
 | Integration | Behavior |
 | --- | --- |
-| Warehouse files | Local filesystem and WebHDFS operations are built in. `WarehouseFileIO` connects other filesystems and object storage. |
+| Warehouse files | Local filesystem and WebHDFS operations are built in. `WarehouseFileIO` connects other filesystems and object storage. Locations that no adapter manages are kept as metadata. |
 | Partition expressions | The built-in evaluator handles serialized Hive comparisons, BETWEEN, LIKE, Boolean operators, membership, and null checks. It reports unknown candidates through `hasUnknownPartitions`. Supply `evaluatePartitionExpression` to extend the supported expressions. |
 | File metadata | File metadata is persisted by file ID. Expression-based file filtering and footer caching report `isSupported: false`, allowing the client to use its own reader. |
 | Delegation tokens | `delegationTokens` connects issuance, renewal, and cancellation to an authenticated authority. |
@@ -37,7 +66,9 @@ Hive deployments can extend the service for their storage and identity environme
 | Authentication | TLS client certificates and SASL PLAIN over TLS establish principals. An authorization callback can apply deployment rules. |
 | Operations | The remote shutdown method returns a metastore error. Service shutdown is handled by process signals or `close()`. |
 
-Partition and table filters support Hive metastore comparisons and Boolean forms. Serialized partition expressions support strings, Booleans, numeric primitives, dates, timestamps, decimals, and char and varchar values in the Hive 3.1 and 4.1 Kryo formats. LIKE supports Unicode values and patterns within the basic multilingual plane. Line breaks, supplementary characters in patterns, and oversized matches are reported as unknown across Hive versions. Expressions with unknown results retain candidate partitions, and expression-based drops require a definitive result. Property predicates support read-only JEXL expressions with comparisons, Boolean operators, collection membership, regular expressions, and basic arithmetic. Expression complexity and regular-expression work are bounded.
+Partition and table filters support Hive metastore comparisons and Boolean forms. Serialized partition expressions support strings, Booleans, numeric primitives, dates, timestamps, decimals, and char and varchar values in the Hive 3.1 and 4.1 Kryo formats. LIKE supports Unicode values and patterns within the basic multilingual plane. Line breaks, supplementary characters in patterns, and oversized matches are reported as unknown across Hive versions. Expressions with unknown results retain candidate partitions, and expression-based drops require a definitive result. Expression complexity and regular-expression work are bounded.
+
+Property predicates support read-only JEXL expressions with comparisons, Boolean operators, conditions, collection membership, regular expressions, and arithmetic. Property values are text, and numbers in them are converted by the rules of JEXL. For example, `10 / 4` is 2 and `flag == true` holds for the text `true`. A row whose values do not suit an operator is left out, while Hive fails the request. Method calls are not available.
 
 Table renames preserve associated statistics, grants, constraints, locks, and write IDs. Schema changes retain statistics for columns whose names and types still match.
 
@@ -45,7 +76,9 @@ Partition exchanges validate table schemas, move individual data locations, clea
 
 Partition specs group standard partitions by storage descriptor and return full partition lists for custom locations. Shared specs can be added back with `add_partitions_pspec`.
 
-Transaction replay maps source transaction IDs to target IDs and preserves source write IDs. Transaction and ACID write notifications are available through the notification APIs.
+Transaction replay maps source transaction IDs to target IDs and preserves source write IDs.
+
+Notification messages use Hive's `json-0.2` format and event names. They cover databases, tables, partitions, constraints, column statistics, functions, transactions, inserts, and refresh requests.
 
 Column-statistics aggregation combines scalar values and linearly extrapolates columns with statistics from at least two of the requested partitions. The requested partition order determines the extrapolation. The NDV tuner is available through `metastore.stats.ndv.tuner`. Set `metastore.stats.ndv.densityfunction` to `true` to use Hive’s density estimator for numeric, date, timestamp, and decimal columns.
 

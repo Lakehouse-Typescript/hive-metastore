@@ -5,12 +5,10 @@ import {
   argumentsObject, methodDefinition, RemoteApplicationError, resultFields, resultValue,
 } from './protocol/rpc.js';
 import {
-  decodeMessage, defaultProtocolLimits, encodeMessage, NeedMoreData, ProtocolError,
-  type ProtocolLimits, type ThriftProtocol,
+  defaultProtocolLimits, encodeMessage, NeedMoreData, ProtocolError, type ProtocolLimits, type ThriftProtocol,
 } from './protocol/thrift.js';
-import {
-  detectProtocol, frame, readFrame, readSaslPacket, saslPacket, type ThriftTransport,
-} from './protocol/transport.js';
+import { MessageReceiver } from './protocol/receiver.js';
+import { frame, readSaslPacket, saslPacket, type ThriftTransport } from './protocol/transport.js';
 
 export interface MetastoreClientOptions {
   host?: string;
@@ -60,7 +58,10 @@ export class MetastoreClient {
     socket.setNoDelay(true);
     this.connecting = new Promise<void>((resolve, reject) => {
       let ready = false;
-      let raw: Buffer = Buffer.alloc(0), application: Buffer = Buffer.alloc(0);
+      const receiver = new MessageReceiver(name => {
+        const method = methodDefinition(name);
+        return method ? resultFields(method) : [];
+      }, this.limits, this.framed ? 'framed' : 'buffered');
       let authenticating = Boolean(this.options.saslPlain);
       const timer = setTimeout(() => socket.destroy(new Error('Metastore connection timed out')),
         this.options.timeoutMs ?? 30_000).unref();
@@ -87,46 +88,22 @@ export class MetastoreClient {
       socket.on('error', error => { close(error); });
       socket.on('close', () => close(new Error('Metastore connection closed')));
       socket.on('data', chunk => {
-        raw = raw.length ? Buffer.concat([raw, chunk]) : chunk;
+        receiver.raw.push(chunk);
         try {
-          if (raw.length + application.length > this.limits.maxMessageBytes * 2 + 65536) {
+          if (receiver.length > this.limits.maxMessageBytes * 2 + 65536) {
             throw new ProtocolError('Metastore response buffer exceeds the configured limit');
           }
           if (authenticating) {
-            const packet = readSaslPacket(raw);
-            raw = raw.subarray(packet.bytes);
+            const packet = readSaslPacket(receiver.raw.view);
+            receiver.raw.consume(packet.bytes);
             if (packet.status !== 5) throw new Error('SASL authentication failed');
             authenticating = false;
             complete();
           }
-          while (ready && (raw.length || application.length)) {
-            if (this.framed && raw.length) {
-              try {
-                const packet = readFrame(raw, this.limits.maxMessageBytes);
-                raw = raw.subarray(packet.bytes);
-                application = application.length ? Buffer.concat([application, packet.value]) : packet.value;
-              } catch (error) {
-                if (!(error instanceof NeedMoreData) || !application.length) throw error;
-              }
-            }
-            const input = this.framed ? application : raw;
-            const protocol = detectProtocol(input);
-            let decoded: ReturnType<typeof decodeMessage>;
-            try {
-              decoded = decodeMessage(input, name => {
-                const method = methodDefinition(name);
-                return method ? resultFields(method) : [];
-              }, protocol, this.limits);
-            } catch (error) {
-              if (error instanceof NeedMoreData && this.framed && raw.length >= 4) {
-                const size = raw.readUInt32BE(0);
-                if (raw.length >= size + 4) continue;
-              }
-              throw error;
-            }
-            if (this.framed) application = application.subarray(decoded.bytes);
-            else raw = raw.subarray(decoded.bytes);
-            const { message } = decoded;
+          while (ready) {
+            const received = receiver.next();
+            if (!received) break;
+            const { message } = received;
             const request = this.pending.get(message.sequence);
             if (!request) continue;
             this.pending.delete(message.sequence);

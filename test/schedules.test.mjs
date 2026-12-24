@@ -56,3 +56,55 @@ test('scheduled query lifecycle is exclusive and failures can disable it', async
   await c.call('scheduled_query_maintenance', { type: 3, scheduledQuery: { scheduleKey } });
   await assert.rejects(c.call('get_scheduled_query', scheduleKey), hasType('NoSuchObjectException'));
 });
+
+test('Quartz expressions that Hive refuses are errors', () => {
+  const now = seconds(2026, 12, 16, 9, 1);
+  for (const expression of ['0 0 0 * * MON', '0 0 0 * * *', '0 0 0 ? * ?', '0 0/60 * * * ?', '0 0 */24 * * ?', '0 0 0 L-0 * ?',
+    '0 0 0 * * ? 2026-2024', '* * * * *']) {
+    assert.throws(() => nextQuartzTime(expression, now), hasType('InvalidInputException'), expression);
+  }
+  assert.equal(nextQuartzTime('0 /5 * * * ?', now), seconds(2026, 12, 16, 9, 5));
+  assert.equal(nextQuartzTime('0 0 */23 * * ?', now), seconds(2026, 12, 16, 23));
+  // Times are 32-bit seconds in the metastore interface.
+  assert.equal(nextQuartzTime('0 0 0 1 1 ? 2099', now), undefined);
+});
+
+test('schedule settings accept Hive names and time units', async t => {
+  const { server } = await fixture(t, { config: {
+    'hive.metastore.scheduled.queries.progress.timeout': '10m', 'metastore.scheduled.queries.execution.max.age': '2d',
+  } });
+  const scheduleKey = { scheduleName: 'daily', clusterNamespace: 'warehouse' };
+  const query = { scheduleKey, enabled: true, schedule: '0 0 0 * * ?', user: 'user03', query: 'SELECT 1', nextExecution: 1 };
+  const stored = () => server.store.transaction(false, tx => tx.list({ kind: 'scheduledExecution' }));
+  const age = (id, seconds) => server.store.transaction(true, async tx => {
+    const row = (await tx.list({ kind: 'scheduledExecution' })).find(row => BigInt(row.key.key) === id);
+    await tx.put(row.key, { ...row.value, lastUpdate: row.value.lastUpdate - seconds });
+  });
+  const start = async () => {
+    await server.call('scheduled_query_maintenance', { type: 2, scheduledQuery: query });
+    return (await server.call('scheduled_query_poll', { clusterNamespace: 'warehouse' })).executionId;
+  };
+  await server.call('scheduled_query_maintenance', { type: 1, scheduledQuery: query });
+  const first = await start();
+  await age(first, 300);
+  await server.maintain();
+  assert.equal(await start(), undefined);
+  await age(first, 400);
+  await server.maintain();
+  assert.equal((await stored())[0].value.state, 4);
+  const second = await start();
+  await server.call('scheduled_query_progress', { scheduledExecutionId: second, state: 3 });
+  await age(first, 2 * 86400);
+  await server.maintain();
+  assert.deepEqual((await stored()).map(row => BigInt(row.key.key)), [second]);
+  // An execution cannot report after its schedule was dropped, also when a new one has the same name.
+  const third = await start();
+  await server.call('scheduled_query_maintenance', { type: 3, scheduledQuery: { scheduleKey } });
+  await server.call('scheduled_query_maintenance', { type: 1, scheduledQuery: query });
+  await assert.rejects(server.call('scheduled_query_progress', { scheduledExecutionId: third, state: 3 }), hasType('InvalidOperationException'));
+});
+
+test('scheduled queries can be disabled by their Hive name', async t => {
+  const { server } = await fixture(t, { config: { 'hive.metastore.scheduled.queries.enabled': 'false' } });
+  await assert.rejects(server.call('scheduled_query_poll', { clusterNamespace: 'warehouse' }), hasType('MetaException'));
+});

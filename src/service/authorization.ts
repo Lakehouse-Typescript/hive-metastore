@@ -1,10 +1,10 @@
 import type { StructValue } from '../protocol/schema-types.js';
 import {
-  array, fail, integer, key, object, register, type Registry, type ServiceContext, text,
+  array, fail, integer, key, normalized, object, register, type Registry, type ServiceContext, text,
 } from './common.js';
 import { partitionName } from './warehouse.js';
 
-function roleName(ctx: ServiceContext, value: unknown): string { return ctx.database(value); }
+function roleName(value: unknown): string { return normalized(value, 'role'); }
 
 async function role(ctx: ServiceContext, name: string): Promise<StructValue> {
   return await ctx.tx.get<StructValue>(key('role', ctx.catalog(), '', '', name)) ??
@@ -16,13 +16,13 @@ async function roleGrants(ctx: ServiceContext): Promise<StructValue[]> {
 }
 
 async function grantRole(ctx: ServiceContext, input: StructValue, grant: boolean): Promise<boolean> {
-  const name = roleName(ctx, input.roleName);
+  const name = roleName(input.roleName);
   await role(ctx, name);
   const principal = text(input.principalName);
   const type = integer(input.principalType);
   if (!principal || ![1, 2, 3].includes(type)) fail('MetaException', 'Invalid principal');
   if (type === 2) {
-    const target = roleName(ctx, principal);
+    const target = roleName(principal);
     await role(ctx, target);
     const grants = await roleGrants(ctx);
     const visited = new Set<string>();
@@ -38,7 +38,7 @@ async function grantRole(ctx: ServiceContext, input: StructValue, grant: boolean
   const address = key('roleGrant', ctx.catalog(), '', '', JSON.stringify([name, type, principal]));
   const old = await ctx.tx.get<StructValue>(address);
   if (grant) {
-    if (old) return false;
+    if (old) fail('MetaException', 'Principal ' + principal + ' already has the role ' + name);
     await ctx.tx.put(address, {
       roleName: name, principalName: principal, principalType: type,
       grantOption: Boolean(input.grantOption), grantTime: ctx.now(),
@@ -46,9 +46,9 @@ async function grantRole(ctx: ServiceContext, input: StructValue, grant: boolean
     });
     return true;
   }
-  if (!old) return false;
+  if (!old) return fail('MetaException', 'Principal ' + principal + ' does not have the role ' + name);
   if (input.grantOption) {
-    if (!old.grantOption) return false;
+    if (!old.grantOption) fail('MetaException', 'Principal ' + principal + ' cannot grant the role ' + name);
     await ctx.tx.put(address, { ...old, grantOption: false });
   } else await ctx.tx.delete(address);
   return true;
@@ -141,7 +141,7 @@ async function changePrivileges(ctx: ServiceContext, bag: StructValue, grant: bo
     const address = privilegeKey(scope, privilege);
     const old = await ctx.tx.get<StructValue>(address);
     if (grant) {
-      if (old) continue;
+      if (old) fail('InvalidObjectException', text(info.privilege) + ' is already granted by ' + text(info.grantor));
       await ctx.tx.put(address, {
         ...privilege, grantInfo: { ...info, createTime: info.createTime || ctx.now() },
       });
@@ -149,11 +149,11 @@ async function changePrivileges(ctx: ServiceContext, bag: StructValue, grant: bo
     } else if (old) {
       if (optionOnly) {
         const previous = object(old.grantInfo);
-        if (!previous.grantOption) continue;
+        if (!previous.grantOption) fail('InvalidObjectException', text(info.privilege) + ' has no grant option');
         await ctx.tx.put(address, { ...old, grantInfo: { ...previous, grantOption: false } });
       } else await ctx.tx.delete(address);
       changed = true;
-    }
+    } else fail('InvalidObjectException', 'No privilege ' + text(info.privilege) + ' was granted to ' + text(privilege.principalName));
   }
   return changed;
 }
@@ -185,7 +185,11 @@ export async function privilegeSet(ctx: ServiceContext, ref: StructValue, user: 
   for (let i = 0; i < grants.length; i++) {
     for (const g of grants) if (g.principalType === 2 && roles.has(text(g.principalName).toLowerCase())) roles.add(text(g.roleName));
   }
-  const maps: Record<string, Record<string, unknown[]>> = { userPrivileges: {}, groupPrivileges: {}, rolePrivileges: {} };
+  // Hive lists each role and group of the user, including those without a privilege on this object.
+  const maps: Record<string, Record<string, unknown[]>> = {
+    userPrivileges: {}, rolePrivileges: Object.fromEntries([...roles].map(name => [name, []])),
+    ...(groups.size ? { groupPrivileges: Object.fromEntries([...groups].map(name => [name, []])) } : {}),
+  };
   for (const p of selected) {
     const name = text(p.principalName), type = integer(p.principalType);
     const target = type === 1 && name === user ? maps.userPrivileges
@@ -202,17 +206,17 @@ export async function privilegeSet(ctx: ServiceContext, ref: StructValue, user: 
 export function registerAuthorization(registry: Registry): void {
   register(registry, ['create_role'], true, async (ctx, args) => {
     const input = object(args[0]);
-    const name = roleName(ctx, input.roleName);
+    const name = roleName(input.roleName);
     const address = key('role', ctx.catalog(), '', '', name);
     if (await ctx.tx.get(address)) fail('MetaException', 'Role ' + name + ' already exists');
     await ctx.tx.put(address, { ...input, roleName: name, createTime: ctx.now() });
     return true;
   });
   register(registry, ['drop_role'], true, async (ctx, args) => {
-    const name = roleName(ctx, args[0]);
+    const name = roleName(args[0]);
     if (['public', 'admin'].includes(name)) fail('MetaException', 'Cannot drop a built-in role');
     const address = key('role', ctx.catalog(), '', '', name);
-    if (!await ctx.tx.get(address)) return false;
+    if (!await ctx.tx.get(address)) return true;
     await ctx.tx.delete(address);
     for (const row of await ctx.tx.list<StructValue>({ kind: 'roleGrant', catalog: ctx.catalog() })) {
       if (row.value.roleName === name || row.value.principalType === 2 && text(row.value.principalName).toLowerCase() === name) {
@@ -242,13 +246,23 @@ export function registerAuthorization(registry: Registry): void {
     const req = ctx.method === 'list_roles' ? undefined : object(args[0]);
     const grants = await roleGrants(ctx);
     if (ctx.method === 'get_principals_in_role') {
-      const name = roleName(ctx, req?.roleName);
+      const name = roleName(req?.roleName);
       await role(ctx, name);
       return { principalGrants: grants.filter(g => g.roleName === name) };
     }
     const principal = text(req?.principal_name ?? args[0]);
     const type = integer(req?.principal_type ?? args[1]);
     const selected = grants.filter(g => g.principalName === principal && g.principalType === type);
+    if (type === 1) {
+      // Every user has the public role.
+      const everyone = await role(ctx, 'public');
+      selected.push({ roleName: 'public', principalName: principal, principalType: 1, grantOption: false,
+        grantTime: 0 });
+      if (!req) {
+        return [...await Promise.all(selected.slice(0, -1).map(g => role(ctx, text(g.roleName)))),
+          { ...everyone, createTime: 0 }];
+      }
+    }
     if (req) return { principalGrants: selected };
     return Promise.all(selected.map(g => role(ctx, text(g.roleName))));
   });
@@ -278,7 +292,7 @@ export function registerAuthorization(registry: Registry): void {
     const selected = await matchingPrivileges(ctx, args[2] ? object(args[2]) : undefined);
     return selected.filter(p => (!args[0] || p.principalName === args[0]) && (!args[1] || p.principalType === args[1]));
   });
-  register(registry, ['set_ugi'], false, (_ctx, args) => [...array<string>(args[1]), text(args[0])]);
+  register(registry, ['set_ugi'], false, (_ctx, args) => array<string>(args[1]));
   register(registry, ['add_token', 'get_token', 'remove_token', 'get_all_token_identifiers'], true, async (ctx, args) => {
     const catalog = ctx.catalog();
     if (ctx.method === 'get_all_token_identifiers') {

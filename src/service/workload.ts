@@ -16,10 +16,16 @@ function name(value: unknown): string {
   return result;
 }
 function address(ns: string, plan: string) { return key('resourcePlan', ns, '', '', plan); }
-function poolPath(value: unknown): string {
-  const path = name(value);
-  if (!/^[a-z0-9_]+(?:\.[a-z0-9_]+)*$/.test(path)) fail('InvalidObjectException', 'Invalid pool path');
-  return path;
+function poolPath(value: unknown): string { return name(value); }
+function requireParent(plan: Plan, path: string): void {
+  if (path.includes('.') && !getChild(plan.pools, 'poolPath', parent(path))) {
+    fail('NoSuchObjectException', 'The parent of pool ' + path + ' does not exist');
+  }
+}
+function checkPolicy(value: unknown): void {
+  if (value !== undefined && !['FAIR', 'FIFO'].includes(text(value).toUpperCase())) {
+    fail('InvalidOperationException', 'Invalid scheduling policy ' + text(value));
+  }
 }
 function parent(path: string): string { return path.includes('.') ? path.slice(0, path.lastIndexOf('.')) : ''; }
 function emptyPlan(plan: StructValue): Plan { return { plan, pools: [], mappings: [], triggers: [], poolTriggers: [] }; }
@@ -63,8 +69,7 @@ function validate(plan: Plan): { errors: string[]; warnings: string[] } {
       errors.push('Invalid scheduling policy for pool ' + path);
     }
   }
-  if (!children.has('')) errors.push('Root has no children');
-  else if (Math.abs((children.get('') ?? 0) - 1) > 0.00001) errors.push('Root pool allocations must sum to 1');
+  if (children.has('') && Math.abs((children.get('') ?? 0) - 1) > 0.00001) errors.push('Root pool allocations must sum to 1');
   for (const [path, fraction] of children) if (path && fraction > 1.00001) errors.push('Pool allocations exceed 1: ' + path);
   if (parallelism !== undefined && total > parallelism) errors.push('Pool query parallelism exceeds resource plan parallelism');
   else if (parallelism !== undefined && total < parallelism) warnings.push('Pool query parallelism is below resource plan parallelism');
@@ -95,7 +100,7 @@ export function registerWorkload(registry: Registry): void {
         if (input.queryParallelism !== undefined && integer(input.queryParallelism) < 1) {
           fail('InvalidObjectException', 'Query parallelism must be positive');
         }
-        const size = Number(ctx.settings.config['metastore.wm.default.pool.size'] ?? 4);
+        const size = Number(ctx.config('metastore.wm.default.pool.size') ?? 4);
         if (size > 0) {
           plan.pools.push({ resourcePlanName: n, poolPath: 'default', allocFraction: 1,
             queryParallelism: input.queryParallelism ?? size, ns });
@@ -164,7 +169,8 @@ export function registerWorkload(registry: Registry): void {
       if (change.defaultPoolPath === undefined) delete current.plan.defaultPoolPath;
       else current.plan.defaultPoolPath = requirePool(current, poolPath(change.defaultPoolPath)).poolPath;
     }
-    if (status !== undefined && status !== current.plan.status) {
+    const changed = status !== undefined && status !== current.plan.status;
+    if (changed) {
       const old = integer(current.plan.status);
       if (![1, 2, 3].includes(status) || old === 1 && !req.isForceDeactivate ||
           old === 3 && status === 1 && !req.isEnableAndActivate) {
@@ -187,7 +193,7 @@ export function registerWorkload(registry: Registry): void {
     const next = text(current.plan.name);
     if (next !== oldName) await ctx.tx.delete(address(ns, oldName));
     await ctx.tx.put(address(ns, next), current);
-    return status === 1 ? { fullResourcePlan: current } : {};
+    return changed && status === 1 ? { fullResourcePlan: current } : {};
   });
 
   register(registry, ['create_wm_trigger', 'alter_wm_trigger', 'drop_wm_trigger', 'get_triggers_for_resourceplan',
@@ -226,7 +232,8 @@ export function registerWorkload(registry: Registry): void {
       const old = getChild(plan.pools, 'poolPath', path);
       if (ctx.method === 'create_wm_pool') {
         if (old) fail('AlreadyExistsException', 'Pool already exists');
-        if (parent(path)) requirePool(plan, parent(path));
+        requireParent(plan, path);
+        checkPolicy(input.schedulingPolicy);
         plan.pools.push({ ...input, resourcePlanName: n, poolPath: path, ns });
       } else {
         if (!old) fail('NoSuchObjectException', 'Pool does not exist');
@@ -236,10 +243,11 @@ export function registerWorkload(registry: Registry): void {
           plan.pools = plan.pools.filter(p => p !== old);
           plan.poolTriggers = plan.poolTriggers.filter(p => p.pool !== path);
         } else {
+          if (input.isSetSchedulingPolicy) checkPolicy(input.schedulingPolicy);
           const next = poolPath(input.poolPath ?? path);
           if (next !== path) {
             if (getChild(plan.pools, 'poolPath', next)) fail('AlreadyExistsException', 'Pool already exists');
-            if (parent(next)) requirePool(plan, parent(next));
+            requireParent(plan, next);
             if (next.startsWith(path + '.')) fail('InvalidOperationException', 'A pool cannot contain itself');
             const move = (value: unknown): unknown => typeof value === 'string' &&
               (value === path || value.startsWith(path + '.')) ? next + value.slice(path.length) : value;

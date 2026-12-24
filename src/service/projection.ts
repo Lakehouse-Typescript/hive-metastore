@@ -9,6 +9,8 @@ export function projectMetadata(input: StructValue, spec: unknown, options: {
 } = {}): StructValue {
   const projection = spec ? object(spec) : {};
   const fields = array<string>(projection.fieldList);
+  if (!fields.length && !options.skipColumns && !text(options.include ?? projection.includeParamKeyPattern) &&
+      !text(options.exclude ?? projection.excludeParamKeyPattern)) return input;
   const root: Selection = { all: !fields.length, fields: new Map() };
   for (const field of fields) {
     let node = root;

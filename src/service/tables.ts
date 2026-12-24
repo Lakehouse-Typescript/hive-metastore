@@ -1,14 +1,14 @@
 import type { StructValue } from '../protocol/schema-types.js';
 import {
-  array, fail, integer, key, limit, matchesPattern, object, register, type Registry,
+  array, fail, integer, key, long, limit, matchesPattern, object, objectName, register, type Registry,
   type ServiceContext, text, writeIdSequence,
 } from './common.js';
-import { childLocation, withinLocation } from './warehouse.js';
+import { childLocation, tableDirectory, warehouseLocation, withinLocation } from './warehouse.js';
 import { relocateTableConstraints, storeConstraints } from './objects.js';
 import { readAccurateStats, reconcileStatistics, statsWithSnapshot, tableAtSnapshot } from './statistics.js';
 import { relocateTablePrivilege } from './authorization.js';
 import { relocateTableLocks } from './transactions.js';
-import { relocateTableCompactions } from './compactions.js';
+import { relocateTableCompactions, removeTableCompactions } from './compactions.js';
 import { compileFilter, type FilterField } from './filter.js';
 import { projectMetadata } from './projection.js';
 
@@ -16,15 +16,39 @@ function columns(value: unknown): StructValue[] {
   return array<StructValue>(value);
 }
 
-function validateColumns(fields: StructValue[], label: string): void {
+const columnTypes = new Set([
+  'void', 'boolean', 'tinyint', 'smallint', 'int', 'bigint', 'float', 'double', 'decimal', 'string', 'varchar', 'char',
+  'binary', 'date', 'datetime', 'timestamp', 'interval_year_month', 'interval_day_time',
+  'array', 'map', 'struct', 'uniontype',
+]);
+
+function validateColumns(fields: StructValue[], label: string, error: string): void {
   const seen = new Set<string>();
   for (const field of fields) {
-    const name = text(field.name).toLowerCase();
-    if (!name || seen.has(name) || !text(field.type)) {
-      fail('InvalidObjectException', 'Invalid ' + label + ' column ' + name);
+    const name = text(field.name).toLowerCase(), type = text(field.type);
+    if (!name || seen.has(name)) fail(error, 'Invalid ' + label + ' column ' + name);
+    // Hive checks the outermost type name and leaves nested types to the SerDe.
+    if (type !== '<derived from deserializer>' && !columnTypes.has(/^\w*/.exec(type)![0].toLowerCase())) {
+      fail(error, 'Invalid column type: ' + type);
     }
     seen.add(name);
   }
+}
+
+/** Fills the collections that Hive always returns, so that clients can read them without null checks. */
+export function storageDescriptor(input: StructValue): StructValue {
+  const serde = input.serdeInfo ? object(input.serdeInfo) : {};
+  const skewed = input.skewedInfo ? object(input.skewedInfo) : {};
+  return {
+    ...input, cols: array(input.cols), bucketCols: array(input.bucketCols), sortCols: array(input.sortCols),
+    compressed: input.compressed ?? false, numBuckets: input.numBuckets ?? 0, parameters: input.parameters ?? {},
+    storedAsSubDirectories: input.storedAsSubDirectories ?? false,
+    serdeInfo: { ...serde, parameters: serde.parameters ?? {} },
+    skewedInfo: {
+      skewedColNames: array(skewed.skewedColNames), skewedColValues: array(skewed.skewedColValues),
+      skewedColValueLocationMaps: skewed.skewedColValueLocationMaps ?? new Map(),
+    },
+  };
 }
 
 export function external(table: StructValue): boolean {
@@ -32,29 +56,40 @@ export function external(table: StructValue): boolean {
     text((table.parameters as StructValue | undefined)?.EXTERNAL).toUpperCase() === 'TRUE';
 }
 
+/** Whether Hive owns the table's files, so that it can move or remove them. */
+export function ownsFiles(table: StructValue): boolean {
+  return table.tableType !== 'VIRTUAL_VIEW' && (!external(table) ||
+    text((table.parameters as StructValue | undefined)?.['external.table.purge']).toUpperCase() === 'TRUE');
+}
+
 function tableLocation(database: StructValue, table: StructValue): string {
   const base = external(table)
     ? text(database.locationUri)
     : text(database.managedLocationUri) || text(database.locationUri);
-  return childLocation(base, text(table.tableName));
+  return childLocation(base, tableDirectory(text(table.tableName)));
 }
 
-export async function prepareTable(ctx: ServiceContext, input: StructValue): Promise<StructValue> {
+export async function prepareTable(ctx: ServiceContext, input: StructValue, previous?: StructValue): Promise<StructValue> {
+  const error = previous ? 'InvalidOperationException' : 'InvalidObjectException';
   const [catalog, database] = ctx.address(input.catName, input.dbName);
   const name = ctx.table(input.tableName);
-  const db = await ctx.requireDatabase(catalog, database);
+  if (name !== previous?.tableName) objectName(input.tableName, 'table', error);
+  const db = await ctx.tx.get<StructValue>(key('database', catalog, database));
+  if (!db) return fail(error, 'Database ' + database + ' does not exist');
   const table: StructValue = {
     ...input, catName: catalog, dbName: database, tableName: name,
     tableType: text(input.tableType, external(input) ? 'EXTERNAL_TABLE' : 'MANAGED_TABLE'),
     parameters: input.parameters ? { ...object(input.parameters) } : {},
-    partitionKeys: array(input.partitionKeys),
+    partitionKeys: array(input.partitionKeys), retention: input.retention ?? 0,
+    lastAccessTime: input.lastAccessTime ?? 0, rewriteEnabled: input.rewriteEnabled ?? false,
+    writeId: long(input.writeId) > 0n ? input.writeId : previous?.writeId ?? 0n,
   };
-  if (!input.sd) fail('InvalidObjectException', 'A storage descriptor is required');
-  const sd = { ...object(input.sd) };
-  validateColumns(columns(sd.cols), 'table');
-  validateColumns(columns(table.partitionKeys), 'partition');
+  if (!input.sd) fail(error, 'A storage descriptor is required');
+  const sd = storageDescriptor(object(input.sd));
+  validateColumns(columns(sd.cols), 'table', error);
+  validateColumns(columns(table.partitionKeys), 'partition', error);
   if (table.tableType !== 'VIRTUAL_VIEW') {
-    sd.location = text(sd.location) || tableLocation(db, table);
+    sd.location = ctx.location(sd.location) || tableLocation(db, table);
   }
   table.sd = sd;
   return table;
@@ -67,8 +102,6 @@ export async function createTable(ctx: ServiceContext, input: StructValue, const
   const name = text(table.tableName);
   const address = key('table', catalog, database, name);
   if (await ctx.tx.get(address)) fail('AlreadyExistsException', 'Table ' + database + '.' + name + ' already exists');
-  const sd = object(table.sd);
-  if (table.tableType !== 'VIRTUAL_VIEW' && text(sd.location)) await ctx.mkdir(text(sd.location));
   const time = ctx.now();
   table.createTime = time;
   table.id = await ctx.tx.nextId('table');
@@ -76,8 +109,9 @@ export async function createTable(ctx: ServiceContext, input: StructValue, const
   params.transient_lastDdlTime ??= String(time);
   table.parameters = params;
   await ctx.tx.put(address, table);
-  if (constraints) await storeConstraints(ctx, catalog, database, name, constraints);
   await ctx.event('CREATE_TABLE', catalog, database, name, { tableObj: table });
+  if (constraints) await storeConstraints(ctx, catalog, database, name, constraints);
+  if (table.tableType !== 'VIRTUAL_VIEW') await ctx.mkdir(text(object(table.sd).location));
   return table;
 }
 
@@ -85,9 +119,7 @@ export async function dropTable(
   ctx: ServiceContext, catalog: string, database: string, name: string, deleteData: boolean,
 ): Promise<void> {
   const table = await ctx.requireTable(catalog, database, name);
-  const params = table.parameters ? object(table.parameters) : {};
-  const purge = text(params['external.table.purge']).toUpperCase() === 'TRUE';
-  if (deleteData && table.tableType !== 'VIRTUAL_VIEW' && (!external(table) || purge)) {
+  if (deleteData && ownsFiles(table)) {
     const location = text(object(table.sd).location);
     const partitions = await ctx.tx.list<StructValue>({ kind: 'partition', catalog, database, table: name });
     const extraLocations = new Set<string>();
@@ -100,18 +132,46 @@ export async function dropTable(
       if (withinLocation(partLocation, location)) fail('MetaException', 'Partition location contains the table location');
       extraLocations.add(partLocation);
     }
-    for (const partLocation of extraLocations) await ctx.effect('delete', partLocation);
-    await ctx.effect('delete', location);
+    for (const partLocation of extraLocations) await ctx.remove(partLocation);
+    await ctx.remove(location);
   }
   await ctx.tx.delete({ catalog, database, table: name });
+  if (catalog === ctx.catalog()) await removeTableCompactions(ctx, database, name);
   await ctx.event('DROP_TABLE', catalog, database, name, { tableObj: table });
+}
+
+const numericOrder = ['tinyint', 'smallint', 'int', 'bigint', 'decimal', 'float', 'double'];
+const stringTypes = ['string', 'varchar', 'char'];
+
+/** Whether Hive can read data of one column type as another. It compares outer types only. */
+function compatibleTypes(from: string, to: string): boolean {
+  const [before, after] = [from, to].map(type => /^[^(<]*/.exec(type.trim().toLowerCase())![0].trim()) as [string, string];
+  if (before === after) return true;
+  const order = numericOrder.indexOf(before);
+  if (before === 'void') return !['array', 'map', 'struct', 'uniontype'].includes(after);
+  if (stringTypes.includes(after)) {
+    return order >= 0 || stringTypes.includes(before) || before === 'date' || before === 'timestamp';
+  }
+  return order >= 0 && order < numericOrder.indexOf(after);
+}
+
+function checkTypeChanges(ctx: ServiceContext, old: StructValue, updated: StructValue): void {
+  if (text(ctx.config('metastore.disallow.incompatible.col.type.changes')).toLowerCase() !== 'true' ||
+      updated.tableType === 'VIRTUAL_VIEW') return;
+  const next = columns(object(updated.sd).cols);
+  const changed = columns(object(old.sd).cols).flatMap((field, index) => {
+    const replacement = next[index];
+    return !replacement || compatibleTypes(text(field.type), text(replacement.type)) ? [] : [text(replacement.name)];
+  });
+  if (changed.length) fail('InvalidOperationException', 'Incompatible column type changes: ' + changed.join(', '));
 }
 
 async function alterTable(
   ctx: ServiceContext, catalog: string, database: string, name: string, input: StructValue,
   cascade: boolean, expectedKey?: string, expectedValue?: string,
 ): Promise<void> {
-  const old = await ctx.requireTable(catalog, database, name);
+  const old = await ctx.tx.get<StructValue>(key('table', catalog, database, name)) ??
+    fail('InvalidOperationException', database + '.' + name + ' table not found');
   if (expectedKey && expectedValue !== undefined) {
     if (typeof (input.parameters as StructValue | undefined)?.[expectedKey] !== 'string') {
       fail('MetaException', 'New value for table parameter is required: ' + expectedKey);
@@ -122,7 +182,7 @@ async function alterTable(
   }
   const updated = await prepareTable(ctx, {
     ...input, catName: input.catName ?? catalog, dbName: input.dbName ?? database,
-  });
+  }, old);
   const newCatalog = text(updated.catName);
   const newDatabase = text(updated.dbName);
   const newName = text(updated.tableName);
@@ -132,6 +192,7 @@ async function alterTable(
   if (old.tableType !== 'VIRTUAL_VIEW' && JSON.stringify(oldKeys) !== JSON.stringify(newKeys)) {
     fail('InvalidOperationException', 'Partition keys cannot be changed');
   }
+  checkTypeChanges(ctx, old, updated);
   const renamed = catalog !== newCatalog || database !== newDatabase || name !== newName;
   if (renamed && await ctx.tx.get(key('table', newCatalog, newDatabase, newName))) {
     fail('InvalidOperationException', 'Table ' + newDatabase + '.' + newName + ' already exists');
@@ -148,15 +209,16 @@ async function alterTable(
     const newSd = object(updated.sd);
     const newLocation = text(newSd.location);
     let movedTo = '';
-    if (!external(old) && old.tableType !== 'VIRTUAL_VIEW' &&
-        oldLocation === tableLocation(oldDb, old) && newLocation === oldLocation) {
+    if (ownsFiles(old) && warehouseLocation(oldLocation) === tableLocation(oldDb, old) &&
+        newLocation === warehouseLocation(oldLocation)) {
       const destination = tableLocation(newDb, updated);
-      if (destination !== oldLocation) {
+      if (destination !== newLocation && await ctx.move(newLocation, destination)) {
         movedTo = destination;
         newSd.location = movedTo;
-        await ctx.effect('move', oldLocation, movedTo);
       }
     }
+    const relocate = (location: string): string => movedTo && location && withinLocation(oldLocation, location)
+      ? movedTo + warehouseLocation(location).slice(newLocation.length) : location;
     const children = await ctx.tx.list<StructValue>({ catalog, database, table: name });
     await ctx.tx.delete({ catalog, database, table: name });
     await ctx.tx.put(key('table', newCatalog, newDatabase, newName), updated);
@@ -179,15 +241,13 @@ async function alterTable(
       }
       if (movedTo && value.sd) {
         const sd = { ...object(value.sd) };
-        const location = text(sd.location);
-        if (location.startsWith(oldLocation + '/')) sd.location = movedTo + location.slice(oldLocation.length);
+        sd.location = relocate(text(sd.location));
         value.sd = sd;
       }
       if (movedTo && value.parameters) {
         const parameters = { ...object(value.parameters) };
-        const location = text(parameters.original_location);
-        if (location === oldLocation || location.startsWith(oldLocation + '/')) {
-          parameters.original_location = movedTo + location.slice(oldLocation.length);
+        if (text(parameters.original_location)) {
+          parameters.original_location = relocate(text(parameters.original_location));
           value.parameters = parameters;
         }
       }
@@ -229,7 +289,6 @@ async function alterTable(
 }
 
 async function tablesIn(ctx: ServiceContext, catalog: string, database: string): Promise<StructValue[]> {
-  await ctx.requireDatabase(catalog, database);
   return (await ctx.tx.list<StructValue>({ kind: 'table', catalog, database })).map(row => row.value);
 }
 
@@ -261,20 +320,28 @@ export function registerTables(registry: Registry): void {
   register(registry, ['get_table_objects_by_name', 'get_table_objects_by_name_req'], false, async (ctx, args) => {
     const req = typeof args[0] === 'object' ? object(args[0]) : undefined;
     const [catalog, database] = ctx.address(req?.catName, req?.dbName ?? args[0]);
-    const names = array<string>(req?.tblNames ?? args[1]);
-    const tables = await tablesIn(ctx, catalog, database);
-    const wanted = new Set(names.map(n => n.toLowerCase()));
-    const result = tables.filter(t => wanted.has(text(t.tableName)) &&
-      (!req?.tablesPattern || matchesPattern(text(t.tableName), text(req.tablesPattern))))
-      .map(t => projectMetadata(t, req?.projectionSpec));
+    if (!database) fail('UnknownDBException', 'A database name is required');
+    const names = req?.tblNames ?? args[1];
+    if (names === undefined && typeof req?.tablesPattern !== 'string') fail('InvalidOperationException', 'Table names are required');
+    const wanted = names === undefined
+      ? (await ctx.listKeys({ kind: 'table', catalog, database })).map(address => address.table)
+      : [...new Set(array<string>(names).map(name => ctx.table(name)))];
+    const result: StructValue[] = [];
+    for (const name of wanted) {
+      if (req?.tablesPattern && !matchesPattern(name, req.tablesPattern)) continue;
+      const table = await ctx.tx.get<StructValue>(key('table', catalog, database, name));
+      if (table) result.push(projectMetadata(table, req?.projectionSpec));
+    }
     return req ? { tables: result } : result;
   });
   register(registry, ['get_tables', 'get_tables_by_type', 'get_all_tables', 'get_materialized_views_for_rewriting'], false,
     async (ctx, args) => {
       const [catalog, database] = ctx.address(undefined, args[0]);
-      let tables = await tablesIn(ctx, catalog, database);
-      const pattern = text(args[1], '*');
-      if (args[1] !== undefined) tables = tables.filter(t => matchesPattern(text(t.tableName), pattern));
+      if (ctx.method === 'get_tables' || ctx.method === 'get_all_tables') {
+        return (await ctx.listKeys({ kind: 'table', catalog, database }))
+          .map(address => address.table).filter(name => matchesPattern(name, args[1])).sort();
+      }
+      let tables = (await tablesIn(ctx, catalog, database)).filter(t => matchesPattern(text(t.tableName), args[1]));
       if (args[2] !== undefined) tables = tables.filter(t => t.tableType === args[2]);
       if (ctx.method === 'get_materialized_views_for_rewriting') {
         tables = tables.filter(t => t.tableType === 'MATERIALIZED_VIEW' && t.rewriteEnabled === true);
@@ -314,7 +381,7 @@ export function registerTables(registry: Registry): void {
     if (!args.length) return rows.map(r => r.value).filter(t => t.tableType === 'MATERIALIZED_VIEW' && t.rewriteEnabled === true);
     const types = array<string>(args[2]);
     return rows.map(r => r.value).filter(t =>
-      matchesPattern(text(t.dbName), text(args[0])) && matchesPattern(text(t.tableName), text(args[1])) &&
+      matchesPattern(text(t.dbName), args[0]) && matchesPattern(text(t.tableName), args[1]) &&
       (!types.length || types.includes(text(t.tableType))),
     ).map(t => ({
       dbName: t.dbName, tableName: t.tableName, tableType: t.tableType, catName: t.catName,
@@ -324,7 +391,7 @@ export function registerTables(registry: Registry): void {
   register(registry, ['get_tables_ext'], false, async (ctx, args) => {
     const req = object(args[0]);
     const [catalog, database] = ctx.address(req.catalog, req.database);
-    const tables = (await tablesIn(ctx, catalog, database)).filter(t => matchesPattern(text(t.tableName), text(req.tableNamePattern)));
+    const tables = (await tablesIn(ctx, catalog, database)).filter(t => matchesPattern(text(t.tableName), req.tableNamePattern));
     const max = integer(req.limit), mask = integer(req.requestedFields);
     return (max > 0 ? tables.slice(0, max) : tables).map(t => ({
       tblName: t.tableName,
@@ -338,9 +405,8 @@ export function registerTables(registry: Registry): void {
     const req = typeof args[0] === 'object' ? object(args[0]) : undefined;
     const [catalog, database] = ctx.address(req?.catName, req?.dbName ?? args[0]);
     const name = ctx.table(req?.tblName ?? args[1]);
-    if (!await ctx.tx.get(key('database', catalog, database))) fail('UnknownDBException', 'Unknown database ' + database);
     const table = await ctx.tx.get<StructValue>(key('table', catalog, database, name));
-    if (!table) fail('UnknownTableException', 'Unknown table ' + name);
+    if (!table) fail('UnknownTableException', 'Unknown table ' + database + '.' + name);
     const fields = [...columns(object(table.sd).cols)];
     if (ctx.method.startsWith('get_schema')) fields.push(...columns(table.partitionKeys));
     return req ? { fields } : fields;

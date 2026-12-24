@@ -1,40 +1,79 @@
 import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { dirname, isAbsolute, posix, relative, resolve, sep } from 'node:path';
 
 export interface WarehouseFileIO {
   mkdir(location: string): Promise<void>;
   delete(location: string): Promise<void>;
   move(source: string, destination: string): Promise<void>;
+  /** Whether this adapter may change files at the location. Every location is managed when omitted. */
+  manages?(location: string): boolean;
+  /** Lets a move be checked before its metadata is committed. */
+  exists?(location: string): Promise<boolean>;
   recycle?(location: string, purge: boolean): Promise<void>;
   truncateAcid?(location: string, writeId: bigint): Promise<void>;
 }
 
-export function warehouseLocation(location: string): string {
-  if (location.startsWith('file:')) {
-    const url = pathToFileURL(resolve(fileURLToPath(location)));
-    return url.pathname === '/' ? url.href : url.href.replace(/\/+$/, '');
+const windows = process.platform === 'win32';
+
+/** Splits a location the way Hadoop does. The path is raw, so %, ?, # and spaces are ordinary characters. */
+export function splitLocation(location: string): { scheme: string; authority: string; path: string } {
+  let scheme = '', authority = '', path = location;
+  const match = /^([a-z][a-z\d+.-]*):/i.exec(location);
+  if (match && !(windows && match[1]!.length === 1)) {
+    scheme = match[1]!.toLowerCase();
+    path = location.slice(match[0].length);
   }
-  if (/^[a-z][a-z\d+.-]*:/i.test(location)) return location.replace(/\/+$/, '');
-  return warehouseLocation(pathToFileURL(resolve(location)).href);
+  if (scheme && path.startsWith('//')) {
+    const end = path.indexOf('/', 2);
+    authority = path.slice(2, end < 0 ? undefined : end);
+    path = end < 0 ? '' : path.slice(end);
+  }
+  return { scheme, authority, path };
+}
+
+function joinLocation(scheme: string, authority: string, path: string): string {
+  const normalized = posix.normalize('/' + path);
+  const trimmed = normalized.length > 1 ? normalized.replace(/\/+$/, '') : authority ? '' : '/';
+  return scheme + ':' + (authority ? '//' + authority : '') + trimmed;
+}
+
+/** The canonical form of a location, such as file:/warehouse/sales.db. */
+export function warehouseLocation(location: string): string {
+  const { scheme, authority, path } = splitLocation(location);
+  if (scheme) return joinLocation(scheme, authority, path);
+  const local = resolve(path);
+  return joinLocation('file', '', windows ? local.replaceAll('\\', '/') : local);
+}
+
+/** Resolves a location from a client against the filesystem that holds the warehouse. */
+export function qualifyLocation(location: string, warehouse: string): string {
+  const value = splitLocation(location), base = splitLocation(warehouseLocation(warehouse));
+  if (value.path.includes('\0') || (value.path ? !value.path.startsWith('/') : !value.authority)) {
+    throw new Error('Location must be an absolute path: ' + location);
+  }
+  const scheme = value.scheme || base.scheme;
+  const authority = value.authority || (scheme === base.scheme ? base.authority : '');
+  return joinLocation(scheme, authority, value.path);
 }
 
 export function withinLocation(parent: string, child: string): boolean {
   if (!parent || !child) return false;
-  const root = warehouseLocation(parent).replace(/\/+$/, '');
-  const location = warehouseLocation(child).replace(/\/+$/, '');
+  const root = warehouseLocation(parent).replace(/\/$/, '');
+  const location = warehouseLocation(child).replace(/\/$/, '');
   return location === root || location.startsWith(root + '/');
 }
 
 export function childLocation(parent: string, child: string): string {
-  const relativeChild = child.replace(/^\/+/, '');
-  if (relativeChild.split('/').some(part => part === '.' || part === '..' || part.includes('\0'))) {
+  const parts = child.split('/').filter(Boolean);
+  if (parts.some(part => part === '.' || part === '..' || part.includes('\0'))) {
     throw new Error('Invalid warehouse child path');
   }
-  if (parent.startsWith('file:')) {
-    return pathToFileURL(join(fileURLToPath(parent), relativeChild)).href;
-  }
-  return parent.replace(/\/+$/, '') + '/' + encodeURI(relativeChild).replace(/[?#]/g, encodeURIComponent);
+  return [warehouseLocation(parent).replace(/\/$/, ''), ...parts].join('/');
+}
+
+/** The directory name of a table. Hive writes special characters as their ASCII code, such as a-45-b. */
+export function tableDirectory(name: string): string {
+  return name.replace(/[^\p{L}\p{Nd}_]/gu, character => '-' + character.charCodeAt(0) + '-');
 }
 
 function inside(root: string, path: string): boolean {
@@ -43,9 +82,10 @@ function inside(root: string, path: string): boolean {
 }
 
 function localPath(location: string): string {
-  if (location.startsWith('file:')) return resolve(fileURLToPath(location));
-  if (/^[a-z][a-z\d+.-]*:/i.test(location)) throw new Error('A warehouse file adapter is required for ' + location);
-  return resolve(location);
+  const { scheme, authority, path } = splitLocation(warehouseLocation(location));
+  if (scheme !== 'file') throw new Error('A warehouse file adapter is required for ' + location);
+  if (authority && authority !== 'localhost') throw new Error('File locations cannot name a host: ' + location);
+  return resolve(windows ? path.replace(/^\/(?=[a-z]:)/i, '') : path);
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -57,22 +97,40 @@ async function exists(path: string): Promise<boolean> {
 }
 
 export class LocalWarehouseFileIO implements WarehouseFileIO {
-  private readonly root: string;
-  private rootReal: Promise<string> | undefined;
+  private readonly roots: string[];
+  private readonly realRoots = new Map<string, Promise<string>>();
 
-  constructor(location: string) { this.root = localPath(location); }
+  constructor(location: string, additionalRoots: string[] = []) {
+    this.roots = [location, ...additionalRoots].map(localPath);
+  }
+
+  manages(location: string): boolean {
+    let path: string;
+    try { path = localPath(location); } catch { return false; }
+    return this.roots.some(root => inside(root, path));
+  }
+
+  async exists(location: string): Promise<boolean> {
+    return exists(await this.resolveSafe(location, true));
+  }
 
   private async resolveSafe(location: string, allowRoot: boolean): Promise<string> {
     const path = localPath(location);
-    if (!inside(this.root, path) || (!allowRoot && path === this.root)) {
+    const root = this.roots.find(root => inside(root, path));
+    if (root === undefined || (!allowRoot && this.roots.includes(path))) {
       throw new Error('Location is outside the warehouse or is the warehouse root');
     }
-    this.rootReal ??= mkdir(this.root, { recursive: true }).then(() => realpath(this.root));
-    const root = await this.rootReal;
+    let real = this.realRoots.get(root);
+    if (!real) {
+      real = mkdir(root, { recursive: true }).then(() => realpath(root));
+      this.realRoots.set(root, real);
+      real.catch(() => this.realRoots.delete(root));
+    }
+    const allowed = await real;
     let ancestor = path;
     for (;;) {
       try {
-        if (!inside(root, await realpath(ancestor))) throw new Error('Location resolves outside the warehouse');
+        if (!inside(allowed, await realpath(ancestor))) throw new Error('Location resolves outside the warehouse');
         return path;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;

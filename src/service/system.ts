@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto';
 import type { StructValue } from '../protocol/schema-types.js';
 import { recordAcidWrite } from './acid.js';
 import {
-  array, fail, integer, key, long, object, register, type Registry, type ServiceContext, text,
+  array, fail, integer, key, long, object, register, type Registry, seconds, type ServiceContext, text,
 } from './common.js';
-import { propertyExpression } from './property-expression.js';
+import { propertyExpression, propertyPredicate, propertyText } from './property-expression.js';
 import { partitionName } from './warehouse.js';
 
 const metaConf = [
@@ -15,7 +15,7 @@ const metaConf = [
   ['metastore.partition.order.expr', 'hive.metastore.partition.order.expr', '"PART_NAME" asc'],
   ['metastore.client.capability.check', 'hive.metastore.client.capability.check', 'true'],
   ['metastore.max.event.response', 'hive.metastore.max.event.response', '1000000'],
-  ['metastore.disallow.incompatible.col.type.changes', 'hive.metastore.disallow.incompatible.col.type.changes', 'true'],
+  ['metastore.disallow.incompatible.col.type.changes', 'hive.metastore.disallow.incompatible.col.type.changes', 'false'],
   ['metastore.expression.proxy', 'hive.metastore.expression.proxy', 'org.apache.hadoop.hive.ql.optimizer.ppr.PartitionExpressionForMetastore'],
   ['metastore.scheduled.queries.enabled', 'hive.metastore.scheduled.queries.enabled', 'true'],
   ['metastore.scheduled.queries.execution.timeout', 'hive.metastore.scheduled.queries.progress.timeout', '120'],
@@ -41,18 +41,30 @@ export async function initializeSystem(ctx: ServiceContext): Promise<void> {
 async function* notifications(ctx: ServiceContext, after: bigint): AsyncGenerator<StructValue> {
   const scope = { kind: 'notification', catalog: '', database: '', table: '' };
   let cursor = after > 0n ? after.toString().padStart(20, '0') : '';
-  if (!ctx.tx.listAfter) {
-    const rows = await ctx.tx.list<StructValue>(scope);
-    rows.sort((a, b) => long(a.value.eventId) < long(b.value.eventId) ? -1 : 1);
-    for (const row of rows) if (long(row.value.eventId) > after) yield row.value;
-    return;
-  }
   for (;;) {
-    const rows = await ctx.tx.listAfter<StructValue>(scope, cursor, 256);
+    const rows = await ctx.listAfter<StructValue>(scope, cursor, 256);
     if (!rows.length) return;
     for (const row of rows) yield row.value;
     cursor = rows[rows.length - 1]!.key.key;
   }
+}
+
+/** Deletes notification events past their time to live. Returns whether more of them remain. */
+export async function pruneNotifications(ctx: ServiceContext, limit = 500): Promise<boolean> {
+  const name = 'metastore.event.db.listener.timetolive';
+  const configured = ctx.config(name);
+  const lifetime = configured === undefined ? 86400 : seconds(configured);
+  if (lifetime === undefined) return fail('MetaException', 'Invalid value for ' + name + ': ' + configured);
+  const cutoff = Date.now() / 1000 - lifetime;
+  const scope = { kind: 'notification', catalog: '', database: '', table: '' };
+  const expired = (row: { value: StructValue } | undefined) => row && integer(row.value.eventTime) < cutoff;
+  if (!expired((await ctx.listAfter<StructValue>(scope, '', 1))[0])) return false;
+  const rows = await ctx.listAfter<StructValue>(scope, '', limit);
+  for (const row of rows) {
+    if (!expired(row)) return false;
+    await ctx.tx.delete(row.key);
+  }
+  return rows.length === limit;
 }
 
 function matchesEvent(event: StructValue, req: StructValue, count: boolean, defaultCatalog: string): boolean {
@@ -68,19 +80,19 @@ function matchesEvent(event: StructValue, req: StructValue, count: boolean, defa
   return (!include.length || include.includes(text(event.eventType))) && !exclude.includes(text(event.eventType));
 }
 
-async function insertEvent(ctx: ServiceContext, req: StructValue, insert: StructValue, values: string[]): Promise<bigint> {
+async function listenerEvent(
+  ctx: ServiceContext, req: StructValue, values: string[], type: 'INSERT' | 'RELOAD', data: StructValue,
+): Promise<bigint> {
   const [catalog, db] = ctx.address(req.catName, req.dbName);
   const name = ctx.table(req.tableName);
   const table = await ctx.requireTable(catalog, db, name);
   let partition: StructValue | undefined;
-  if (array(table.partitionKeys).length) {
+  if (array(table.partitionKeys).length && (type === 'INSERT' || values.length)) {
     const part = partitionName(array<StructValue>(table.partitionKeys), values);
     partition = await ctx.tx.get<StructValue>(key('partition', catalog, db, name, part)) ??
       fail('NoSuchObjectException', 'Partition ' + part + ' does not exist');
   }
-  return ctx.event('INSERT', catalog, db, name, {
-    tableObj: table, partitionObj: partition, replace: insert.replace, files: insert.filesAdded ?? [],
-  });
+  return ctx.event(type, catalog, db, name, { tableObj: table, partitionObj: partition, ...data });
 }
 
 async function writeNotification(ctx: ServiceContext, req: StructValue, catalogName?: unknown): Promise<void> {
@@ -121,7 +133,10 @@ export function registerSystem(registry: Registry): void {
     (ctx, args) => {
       const name = text(args[0]);
       if (ctx.method === 'get_config_value') {
-        if (name && !safeConfig(name)) fail('ConfigValSecurityException', 'Configuration key cannot be accessed');
+        if (!safeConfig(name)) fail('ConfigValSecurityException', 'Configuration key cannot be accessed');
+        if (!Object.hasOwn(ctx.settings.config, name) && /^(hive\.)?metastore\.warehouse\.dir$/.test(name)) {
+          return ctx.settings.warehouse;
+        }
         return ctx.settings.config[name] ?? text(args[1]);
       }
       if (ctx.method === 'getOptions') {
@@ -151,8 +166,7 @@ export function registerSystem(registry: Registry): void {
       if (ctx.method === 'get_current_notificationEventId') return { eventId: await ctx.tx.currentId('notification') };
       const req = object(args[0]);
       const count = ctx.method === 'get_notification_events_count';
-      const configured = Number(ctx.settings.config['metastore.max.event.response'] ??
-        ctx.settings.config['hive.metastore.max.event.response'] ?? 1_000_000);
+      const configured = Number(ctx.config('metastore.max.event.response') ?? 1_000_000);
       const cap = Number.isSafeInteger(configured) && configured > 0 ? configured : 1_000_000;
       const requested = integer(req.maxEvents);
       const max = requested > 0 ? Math.min(requested, cap) : cap;
@@ -175,11 +189,17 @@ export function registerSystem(registry: Registry): void {
   register(registry, ['fire_listener_event'], true, async (ctx, args) => {
     const req = object(args[0]), data = object(req.data);
     const inserts = data.insertData ? [object(data.insertData)] : array<StructValue>(data.insertDatas);
+    if (data.refreshEvent !== undefined) {
+      return { eventIds: [await listenerEvent(ctx, req, array<string>(req.partitionVals), 'RELOAD', { refresh: data.refreshEvent })] };
+    }
     if (!data.insertData && !data.insertDatas) fail('MetaException', 'Unsupported listener event');
     const ids: bigint[] = [];
     for (const insert of inserts) {
       if (!data.insertData && !insert.partitionVal) fail('MetaException', 'Partition values are required for bulk events');
-      ids.push(await insertEvent(ctx, req, insert, array<string>(data.insertData ? req.partitionVals : insert.partitionVal)));
+      const directories = array<string>(insert.subDirectoryList);
+      const files = array<string>(insert.filesAdded).map((file, index) => file + '###' + (directories[index] ?? ''));
+      ids.push(await listenerEvent(ctx, req, array<string>(data.insertData ? req.partitionVals : insert.partitionVal), 'INSERT',
+        { replace: insert.replace, files }));
     }
     return { eventIds: ids };
   });
@@ -192,7 +212,11 @@ export function registerSystem(registry: Registry): void {
           await writeNotification(ctx, { ...item, db: req.db, table: req.table }, req.catalog);
         }
       } else {
-        const rows = await ctx.tx.list<StructValue>({ kind: 'writeNotification', catalog: ctx.catalog() });
+        const id = long(req.txnId).toString(), rows = [];
+        for (const address of await ctx.listKeys({ kind: 'writeNotification', catalog: ctx.catalog() })) {
+          if (!address.database && (JSON.parse(address.key) as string[])[0] !== id) continue;
+          rows.push({ value: (await ctx.tx.get<StructValue>(address))! });
+        }
         return rows.filter(({ value }) => value.txnId === long(req.txnId) &&
           (!req.dbName || req.dbName === '*' || value.database === text(req.dbName).toLowerCase()) &&
           (!req.tableName || req.tableName === '*' || value.table === text(req.tableName).toLowerCase()))
@@ -276,12 +300,12 @@ export function registerSystem(registry: Registry): void {
       }
       return true;
     }
-    const predicate = propertyExpression(text(req.mapPredicate));
+    const predicate = propertyPredicate(text(req.mapPredicate));
     const select = array<string>(req.mapSelection);
     const properties: Record<string, StructValue> = Object.create(null) as Record<string, StructValue>;
     for (const row of await ctx.tx.list<StructValue>({ kind: 'property', catalog: 'hms' })) {
       if (!row.key.key.startsWith(text(req.mapPrefix))) continue;
-      if (predicate(row.value) !== true) continue;
+      if (!predicate(row.value)) continue;
       const entries: Array<[string, unknown]> = [];
       for (const name of select) {
         if (Object.hasOwn(row.value, name)) {
@@ -290,8 +314,8 @@ export function registerSystem(registry: Registry): void {
         }
         try {
           const value = propertyExpression(name)(row.value);
-          if (value && typeof value === 'object' && !Array.isArray(value) && !(value instanceof Set)) {
-            entries.push(...Object.entries(value).filter(([, v]) => v != null).map(([k, v]) => [k, String(v)] as [string, string]));
+          if (value instanceof Map) {
+            for (const [k, v] of value) if (v != null) entries.push([propertyText(k), propertyText(v)]);
           }
         } catch {
           // Hive ignores an invalid projection and continues with the remaining fields.

@@ -519,6 +519,25 @@ function hiveLike(value: string, pattern: string): boolean {
   }
   return sqlLike(value, normalized);
 }
+function compareScalars(op: string, a: NonNullable<Scalar>, b: NonNullable<Scalar>, constant: boolean): Truth {
+  let order: number;
+  if (typeof a === 'string' && typeof b === 'string' && constant) {
+    // Hive compares writable strings as UTF-8 bytes when a constant is involved.
+    order = Buffer.compare(Buffer.from(a), Buffer.from(b));
+  } else if (typeof a === 'number' && typeof b === 'number' && (Number.isNaN(a) || Number.isNaN(b))) {
+    order = Number.isNaN(a) ? Number.isNaN(b) ? 0 : 1 : -1;
+  } else order = a < b ? -1 : a > b ? 1 : 0;
+  switch (op) {
+    case 'eq': case 'eqNullSafe': return order === 0;
+    case 'ne': case 'neNullSafe': return order !== 0;
+    case 'lt': return order < 0;
+    case 'le': return order <= 0;
+    case 'gt': return order > 0;
+    case 'ge': return order >= 0;
+    default: return null;
+  }
+}
+
 function evaluate(node: Expression, row: Map<string, Scalar>, defaultName: string): Scalar {
   if (node.kind === 'constant') return node.value;
   if (node.kind === 'column') return row.get(node.name.toLowerCase()) ?? null;
@@ -549,9 +568,12 @@ function evaluate(node: Expression, row: Map<string, Scalar>, defaultName: strin
   if (op === 'between' && args.length === 4) {
     const invert = truth(evaluate(args[0]!, row, defaultName));
     if (invert === null) return null;
-    const compare = (operator: string, bound: Expression) => truth(evaluate({
-      kind: 'call', op: operator, args: [args[1]!, bound], type: 'boolean',
-    }, row, defaultName));
+    const value = evaluate(args[1]!, row, defaultName);
+    const compare = (operator: string, bound: Expression): Truth => {
+      const limit = evaluate(bound, row, defaultName);
+      return value === null || limit === null ? null
+        : compareScalars(operator, value, limit, args[1]!.kind === 'constant' || bound.kind === 'constant');
+    };
     const lower = compare('ge', args[2]!);
     if (lower === null) return null;
     if (!invert && !lower) return false;
@@ -583,23 +605,7 @@ function evaluate(node: Expression, row: Map<string, Scalar>, defaultName: strin
     if (op === 'eqNullSafe' || op === 'neNullSafe') return (a === b) === (op === 'eqNullSafe');
     return null;
   }
-  let order: number;
-  if (typeof a === 'string' && typeof b === 'string' &&
-      (args[0]!.kind === 'constant' || args[1]!.kind === 'constant')) {
-    // Hive compares writable strings as UTF-8 bytes when a constant is involved.
-    order = Buffer.compare(Buffer.from(a), Buffer.from(b));
-  } else if (typeof a === 'number' && typeof b === 'number' && (Number.isNaN(a) || Number.isNaN(b))) {
-    order = Number.isNaN(a) ? Number.isNaN(b) ? 0 : 1 : -1;
-  } else order = a < b ? -1 : a > b ? 1 : 0;
-  switch (op) {
-    case 'eq': case 'eqNullSafe': return order === 0;
-    case 'ne': case 'neNullSafe': return order !== 0;
-    case 'lt': return order < 0;
-    case 'le': return order <= 0;
-    case 'gt': return order > 0;
-    case 'ge': return order >= 0;
-    default: return null;
-  }
+  return compareScalars(op, a, b, args[0]!.kind === 'constant' || args[1]!.kind === 'constant');
 }
 
 /** Compile supported Hive Kryo expressions. An unrecognized graph stays unknown. */

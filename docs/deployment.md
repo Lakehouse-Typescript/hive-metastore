@@ -25,7 +25,27 @@ Custom metadata stores should provide atomic transactions, consistent read snaps
 
 For replication that restores a lower write-ID watermark, implement the optional `setId` transaction method. The built-in stores support it. Replay replaces the table's stale write-ID mappings in the same transaction.
 
-Custom stores can implement `listAfter` for key-ordered paging. Notification queries use it to read recent events in bounded pages. Each page contains keys strictly greater than the supplied cursor in ascending order.
+Custom stores can implement three optional methods that avoid reading more than a request needs.
+
+| Method | Result |
+| --- | --- |
+| `listAfter` | The next objects of a scope in ascending key order. Keys are strictly greater than the supplied cursor. |
+| `listKeys` | The keys of a scope without their values. Name listings use it. |
+| `getMany` | The objects with the given keys in one scope, in any order. Missing keys are left out. |
+
+## Retention
+
+Maintenance runs every 30 seconds and removes records that no client needs.
+
+| Records | Kept for |
+| --- | --- |
+| Notification events | `metastore.event.db.listener.timetolive`, one day by default. Accepts units such as `7d` or `12h`. |
+| Committed transactions and their write-ID mappings | One day, and longer while an open transaction can still ask about them |
+| Aborted transactions | One day when they wrote nothing. Others stay until a compaction cleans the files of an unpartitioned table. |
+| Finished scheduled queries | `metastore.scheduled.queries.execution.max.age`, 30 days by default |
+| Finished compactions | The last three successful, three failed, and two refused or aborted compactions of each table or partition |
+
+A replication consumer must read events within their time to live. Raise the setting in `config` for slower consumers.
 
 ## Listener and authentication
 
@@ -108,9 +128,25 @@ The server accepts a `store` implementing `MetadataStore` as an alternative to `
 
 ## Warehouse operations
 
-The local adapter manages directories under the configured warehouse root. Managed table and partition changes create, move, truncate, or delete their data directories according to the request. External-table data follows the table's purge settings.
+The local adapter manages directories under the configured warehouse root. Managed table and partition changes create, move, truncate, or delete their data directories according to the request. The files of an external table stay in place unless `external.table.purge` is `TRUE`.
 
-Warehouse operations are recorded with the metadata transaction and run after it commits. Operations on overlapping paths run in order. The service retries pending operations during startup and periodic maintenance. If an operation fails, the request reports the failure and the committed metadata remains available. Configure the logger to monitor warehouse recovery.
+The service never touches files elsewhere on the machine. A table can have a location outside the warehouse, but the client then creates the directory and deletes its files. To let the service manage more directories, name them with `--managed-root` or the `managedRoots` option.
+
+~~~sh
+npm start -- serve --warehouse /srv/hive/warehouse --managed-root /srv/hive/external
+~~~
+
+| Change | Order | When the file operation fails |
+| --- | --- | --- |
+| Create or truncate a directory | Before the metadata commits | The request fails and no metadata changes |
+| Move | After the metadata commits | The request reports the failure and the service retries the move |
+| Delete | After the metadata commits | The request succeeds, the logger receives an error, and the files stay in place |
+
+A rename fails before any change when its destination directory exists. Moves and deletes are stored with the metadata, so an operation that a crash interrupts finishes at the next start. Operations on overlapping paths run in order. A failed delete is not repeated, because a client may have written new files to the same path since. Configure the logger to learn which files stayed.
+
+## Message limits
+
+Requests and responses can be up to 100 MiB, the default limit of Hive. Set `--max-message-bytes` or `limits.maxMessageBytes` on the server, and `limits.maxMessageBytes` on the TypeScript client. A larger response is reported as an error and the connection stays open.
 
 ## WebHDFS
 
@@ -148,6 +184,12 @@ The adapter also accepts a header provider or a custom fetch implementation for 
 
 Supply `fileIO` to integrate another filesystem. The adapter implements `mkdir`, `delete`, and `move`. It can also implement `truncateAcid` and `recycle` for ACID truncation and change management. Operations should be idempotent because the durable effect queue retries them after interruption.
 
+Adapters should also implement two optional checks. `manages(location)` returns whether the adapter handles a location, and the service leaves other locations to the client. `exists(location)` lets the service refuse a rename onto an existing directory, and skip the move of a directory that was never created.
+
+Locations are Hadoop paths. A space, `%`, or `#` in a location is part of the file name and is not URL-encoded. Decode nothing before using the path.
+
+Version 0.1.0 stored locations as URLs. The first start after an upgrade converts a location when only the directory with the decoded name exists. Back up the metadata before an upgrade.
+
 Use `manageDirectories: false` or `--metadata-only` when another service owns warehouse files. Locations remain in table and partition metadata.
 
 ## Additional integrations
@@ -182,6 +224,8 @@ Run `npm start -- --help` for all options. The following environment variables p
 | `HMS_SQLITE_PATH` | `--sqlite` |
 | `HMS_POSTGRES_URL` | `--postgres` |
 | `HMS_WAREHOUSE` | `--warehouse` |
+| `HMS_MANAGED_ROOTS` | Comma-separated `--managed-root` values |
+| `HMS_MAX_MESSAGE_BYTES` | `--max-message-bytes` |
 | `HMS_TLS_CERT` | `--tls-cert` |
 | `HMS_TLS_KEY` | `--tls-key` |
 | `HMS_TLS_CA` | `--tls-ca` |

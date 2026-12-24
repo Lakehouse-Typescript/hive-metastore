@@ -4,13 +4,11 @@ import type { PoolConfig } from 'pg';
 import type { MetastoreMethods } from './generated/types.js';
 import { argumentsList, methodDefinition, resultFields } from './protocol/rpc.js';
 import {
-  decodeMessage, defaultProtocolLimits, encodeMessage, NeedMoreData, ProtocolError,
-  type ProtocolLimits, type ThriftMessage,
+  defaultProtocolLimits, encodeMessage, NeedMoreData, ProtocolError,
+  type ProtocolLimits, type ThriftMessage, type ThriftProtocol,
 } from './protocol/thrift.js';
-import {
-  detectProtocol, detectTransport, frame, readFrame, readSaslPacket, saslPacket,
-  type ThriftTransport, writeSocket,
-} from './protocol/transport.js';
+import { MessageReceiver } from './protocol/receiver.js';
+import { frame, readSaslPacket, saslPacket, writeSocket } from './protocol/transport.js';
 import { initializeCatalog, registerCatalogs } from './service/catalogs.js';
 import { registerAdministration, type DelegationTokenProvider } from './service/administration.js';
 import { registerCompactions } from './service/compactions.js';
@@ -22,12 +20,16 @@ import { registerPartitions } from './service/partitions.js';
 import { registerTables } from './service/tables.js';
 import { initializeObjects, registerObjects } from './service/objects.js';
 import { registerProcedures, registerSchemas } from './service/schemas.js';
-import { maintainSchedules, registerSchedules } from './service/schedules.js';
+import { maintainSchedules, pruneExecutions, registerSchedules } from './service/schedules.js';
 import { registerStatistics } from './service/statistics.js';
-import { initializeSystem, registerSystem } from './service/system.js';
+import { initializeSystem, pruneNotifications, registerSystem } from './service/system.js';
 import { initializeRoles, registerAuthorization } from './service/authorization.js';
-import { expireTransactions, registerTransactions } from './service/transactions.js';
+import {
+  expireTransactions, initializeTransactions, pruneTransactions, registerTransactions,
+} from './service/transactions.js';
+import { type Effect, overlappingEffects, pendingEffects, performEffect } from './service/effects.js';
 import { LocalWarehouseFileIO, warehouseLocation, type WarehouseFileIO } from './service/warehouse.js';
+import { migrateLocations } from './service/migration.js';
 import { registerWorkload } from './service/workload.js';
 import {
   PostgreSQLMetadataStore, SQLiteMetadataStore, type MetadataStore,
@@ -52,6 +54,8 @@ export interface MetastoreServerOptions {
   sqlitePath?: string;
   postgres?: string | PoolConfig;
   warehouse?: string;
+  /** Additional local directories whose files the service may create, move, and delete. */
+  managedRoots?: string[];
   defaultCatalog?: string;
   fileIO?: WarehouseFileIO;
   delegationTokens?: DelegationTokenProvider;
@@ -69,19 +73,6 @@ export interface MetastoreServerOptions {
 }
 
 type Invocation = { value: unknown; effects: string[] };
-type Effect = {
-  operation: 'mkdir' | 'delete' | 'move' | 'truncate' | 'acidTruncate';
-  location: string; destination?: string; writeId?: bigint;
-};
-
-function overlappingEffects(first: Effect, second: Effect): boolean {
-  const locations = (effect: Effect): string[] => [effect.location, effect.destination]
-    .filter((location): location is string => Boolean(location))
-    .map(location => warehouseLocation(location).replace(/\/+$/, ''));
-  return locations(first).some(a => locations(second).some(b =>
-    a === b || a.startsWith(b + '/') || b.startsWith(a + '/')));
-}
-
 export class MetastoreServer {
   private readonly registry: Registry = new Map();
   private readonly sockets = new Set<Socket>();
@@ -102,8 +93,11 @@ export class MetastoreServer {
     }
     const warehouse = warehouseLocation(options.warehouse ?? './warehouse');
     const manageDirectories = options.manageDirectories ?? true;
+    if (options.managedRoots?.length && (options.fileIO || !manageDirectories)) {
+      throw new Error('Managed roots require the local warehouse adapter');
+    }
     const fileIO = options.fileIO ?? (manageDirectories
-      ? new LocalWarehouseFileIO(warehouse)
+      ? new LocalWarehouseFileIO(warehouse, options.managedRoots)
       : {
         async mkdir() { throw new Error('No warehouse file adapter configured'); },
         async delete() { throw new Error('No warehouse file adapter configured'); },
@@ -114,6 +108,7 @@ export class MetastoreServer {
       defaultCatalog: normalized(options.defaultCatalog ?? 'hive', 'catalog'),
       warehouse, fileIO, manageDirectories, transactionTimeoutMs: options.transactionTimeoutMs ?? 300_000,
       config: this.localConfig, startedAt: BigInt(Math.floor(Date.now() / 1000)), counters: new Map(),
+      log: entry => this.log(entry),
       ...(options.delegationTokens ? { delegationTokens: options.delegationTokens } : {}),
       ...(options.evaluatePartitionExpression ? { evaluatePartitionExpression: options.evaluatePartitionExpression } : {}),
     };
@@ -150,6 +145,8 @@ export class MetastoreServer {
         await initializeObjects(context);
         await initializeSystem(context);
         await initializeRoles(context);
+        await initializeTransactions(context);
+        await migrateLocations(context);
         await expireTransactions(context);
         return context.effects;
       });
@@ -176,12 +173,14 @@ export class MetastoreServer {
       await expireTransactions(context);
       await maintainSchedules(context);
     });
+    // Short transactions let requests run between the batches.
+    for (const prune of [pruneTransactions, pruneNotifications, pruneExecutions]) {
+      for (let batch = 0; batch < 100 && !this.closing; batch++) {
+        const more = await this.store.transaction(true, tx => prune(new ServiceContext(tx, this.settings, 'maintenance')));
+        if (!more) break;
+      }
+    }
     await this.recoverEffects();
-  }
-
-  private async pendingEffects(): Promise<Map<string, Effect>> {
-    const rows = await this.store.transaction(false, tx => tx.list<Effect>({ kind: 'effect' }));
-    return new Map(rows.sort((a, b) => a.key.key.localeCompare(b.key.key)).map(row => [row.key.key, row.value]));
   }
 
   private async processEffect(id: string, pending: Map<string, Effect>): Promise<void> {
@@ -196,17 +195,11 @@ export class MetastoreServer {
       const address = key('effect', '', '', '', id);
       const effect = await tx.get<Effect>(address);
       if (!effect) return;
-      if (effect.operation === 'mkdir') {
-        await this.settings.fileIO.mkdir(effect.location);
-      } else if (effect.operation === 'acidTruncate') {
-        if (!this.settings.fileIO.truncateAcid || !effect.writeId) throw new Error('ACID truncation adapter is required');
-        await this.settings.fileIO.truncateAcid(effect.location, effect.writeId);
-      } else if (effect.operation === 'move') {
-        if (!effect.destination) throw new Error('Missing destination for warehouse move');
-        await this.settings.fileIO.move(effect.location, effect.destination);
-      } else {
-        await this.settings.fileIO.delete(effect.location);
-        if (effect.operation === 'truncate') await this.settings.fileIO.mkdir(effect.location);
+      try { await performEffect(this.settings.fileIO, effect); }
+      catch (error) {
+        // A later attempt could remove new files at the same path, so a failed delete is not repeated.
+        if (effect.operation !== 'delete' && effect.operation !== 'truncate') throw error;
+        this.log({ level: 'error', event: 'warehouse-effect', error: effect.location + ' was not deleted: ' + String(error) });
       }
       await tx.delete(address);
     });
@@ -215,12 +208,12 @@ export class MetastoreServer {
 
   private async processEffects(ids: string[]): Promise<void> {
     if (!ids.length) return;
-    const pending = await this.pendingEffects();
+    const pending = await this.store.transaction(false, pendingEffects);
     for (const id of ids) await this.processEffect(id, pending);
   }
 
   private async recoverEffects(): Promise<void> {
-    const pending = await this.pendingEffects();
+    const pending = await this.store.transaction(false, pendingEffects);
     for (const id of [...pending.keys()]) {
       try { await this.processEffect(id, pending); }
       catch (error) { this.log({ level: 'error', event: 'warehouse-effect', error: String(error) }); }
@@ -321,6 +314,17 @@ export class MetastoreServer {
     return address;
   }
 
+  /** Encodes a response. A result that cannot be sent becomes an error, so the connection stays usable. */
+  private encode(response: ThriftMessage, protocol: ThriftProtocol): Buffer {
+    const method = methodDefinition(response.name);
+    try { return encodeMessage(response, method ? resultFields(method) : [], protocol, this.limits); }
+    catch (error) {
+      const message = 'Cannot send the ' + response.name + ' response: ' + (error instanceof Error ? error.message : String(error));
+      this.log({ level: 'error', event: 'response', method: response.name, error: message });
+      return encodeMessage({ ...response, type: 3, value: { message, type: 6 } }, [], protocol, this.limits);
+    }
+  }
+
   private accept(socket: Socket): void {
     this.sockets.add(socket);
     socket.setNoDelay(true);
@@ -330,8 +334,10 @@ export class MetastoreServer {
     let principal = socket instanceof TLSSocket && socket.authorized
       ? text(socket.getPeerCertificate().subject?.CN) || undefined : undefined;
     const config = { ...this.localConfig };
-    let raw: Buffer = Buffer.alloc(0), application: Buffer = Buffer.alloc(0);
-    let transport: ThriftTransport | undefined = this.options.saslPlain ? 'framed' : undefined;
+    const receiver = new MessageReceiver((name, type) => {
+      const method = methodDefinition(name);
+      return type === 1 || type === 4 ? method?.args ?? [] : method ? resultFields(method) : [];
+    }, this.limits, this.options.saslPlain ? 'framed' : undefined);
     let saslState: 'start' | 'response' | 'ready' = this.options.saslPlain ? 'start' : 'ready';
     let running = false;
     const process = async (): Promise<void> => {
@@ -340,8 +346,8 @@ export class MetastoreServer {
       try {
         while (!socket.destroyed && !this.closing) {
           if (saslState !== 'ready') {
-            const packet = readSaslPacket(raw);
-            raw = raw.subarray(packet.bytes);
+            const packet = readSaslPacket(receiver.raw.view);
+            receiver.raw.consume(packet.bytes);
             if (saslState === 'start') {
               if (packet.status !== 1 || packet.value.toString('utf8') !== 'PLAIN') {
                 await writeSocket(socket, saslPacket(3, Buffer.from('Unsupported SASL mechanism')));
@@ -369,44 +375,17 @@ export class MetastoreServer {
             }
             continue;
           }
-          if (!transport) transport = detectTransport(raw);
-          let input: Buffer;
-          if (transport === 'framed') {
-            if (!application.length || raw.length) {
-              try {
-                const packet = readFrame(raw, this.limits.maxMessageBytes);
-                raw = raw.subarray(packet.bytes);
-                application = application.length ? Buffer.concat([application, packet.value]) : packet.value;
-              } catch (error) {
-                if (!(error instanceof NeedMoreData) || !application.length) throw error;
-              }
-            }
-            input = application;
-          } else input = raw;
-          const protocol = detectProtocol(input);
-          let decoded: ReturnType<typeof decodeMessage>;
-          try {
-            decoded = decodeMessage(input, (name, type) => {
-              const method = methodDefinition(name);
-              return type === 1 || type === 4 ? method?.args ?? [] : method ? resultFields(method) : [];
-            }, protocol, this.limits);
-          } catch (error) {
-            if (error instanceof NeedMoreData && transport === 'framed' && raw.length >= 4 &&
-                raw.length >= raw.readUInt32BE(0) + 4) continue;
-            throw error;
-          }
-          if (transport === 'framed') application = application.subarray(decoded.bytes);
-          else raw = raw.subarray(decoded.bytes);
-          const task = this.reply(decoded.message, principal, config);
+          const received = receiver.next();
+          if (!received) break;
+          const task = this.reply(received.message, principal, config);
           this.active.add(task);
           let response: ThriftMessage | undefined;
           try { response = await task; } finally { this.active.delete(task); }
           if (response && !socket.destroyed) {
-            const method = methodDefinition(response.name);
-            const bytes = encodeMessage(response, method ? resultFields(method) : [], protocol, this.limits);
-            await writeSocket(socket, transport === 'framed' ? frame(bytes) : bytes);
+            const bytes = this.encode(response, received.protocol);
+            await writeSocket(socket, receiver.transport === 'framed' ? frame(bytes) : bytes);
           }
-          if (raw.length + application.length < this.limits.maxMessageBytes) socket.resume();
+          if (receiver.length < this.limits.maxMessageBytes) socket.resume();
         }
       } catch (error) {
         if (!(error instanceof NeedMoreData)) {
@@ -416,12 +395,12 @@ export class MetastoreServer {
       } finally { running = false; }
     };
     socket.on('data', chunk => {
-      raw = raw.length ? Buffer.concat([raw, chunk]) : chunk;
-      if (raw.length + application.length > this.limits.maxMessageBytes * 2 + 65536) {
+      receiver.raw.push(chunk);
+      if (receiver.length > this.limits.maxMessageBytes * 2 + 65536) {
         socket.destroy(new ProtocolError('Connection buffer exceeds the configured limit'));
         return;
       }
-      if (raw.length + application.length > this.limits.maxMessageBytes) socket.pause();
+      if (running && receiver.length > this.limits.maxMessageBytes) socket.pause();
       void process();
     });
   }

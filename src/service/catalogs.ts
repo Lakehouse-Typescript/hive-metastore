@@ -1,25 +1,26 @@
 import type { StructValue } from '../protocol/schema-types.js';
 import {
-  array, fail, key, matchesPattern, object, register, type Registry, type ServiceContext, text,
+  array, fail, key, matchesPattern, normalized, object, objectName, register, type Registry, type ServiceContext, text,
 } from './common.js';
 import { dropTable, external } from './tables.js';
-import { childLocation } from './warehouse.js';
 
 async function createDatabase(ctx: ServiceContext, input: StructValue): Promise<void> {
   const catalog = ctx.catalog(input.catalogName);
-  const name = ctx.database(input.name);
+  const name = objectName(input.name, 'database');
   const cat = await ctx.requireCatalog(catalog);
   const address = key('database', catalog, name);
   if (await ctx.tx.get(address)) fail('AlreadyExistsException', 'Database ' + name + ' already exists');
-  const location = text(input.locationUri) || ctx.databaseLocation(cat, name);
-  await ctx.mkdir(location);
+  const location = ctx.location(input.locationUri) || ctx.databaseLocation(cat, name);
+  const managedLocation = ctx.location(input.managedLocationUri);
   const db: StructValue = {
     ...input, name, catalogName: catalog, locationUri: location,
     parameters: input.parameters ?? {}, createTime: ctx.now(), type: input.type ?? 1,
+    ...(managedLocation ? { managedLocationUri: managedLocation } : {}),
   };
-  if (text(db.managedLocationUri)) await ctx.mkdir(text(db.managedLocationUri));
   await ctx.tx.put(address, db);
   await ctx.event('CREATE_DATABASE', catalog, name, '', { dbObj: db });
+  await ctx.mkdir(location);
+  await ctx.mkdir(managedLocation);
 }
 
 async function dropDatabase(
@@ -42,15 +43,15 @@ async function dropDatabase(
     const location = text(db.locationUri);
     const hasExternal = tables.some(row => external(row.value));
     if (!hasExternal) {
-      await ctx.effect('delete', location);
+      await ctx.remove(location);
       const managed = text(db.managedLocationUri);
-      if (managed && managed !== location) await ctx.effect('delete', managed);
+      if (managed !== location) await ctx.remove(managed);
     }
   }
   await ctx.event('DROP_DATABASE', catalog, name, '', { dbObj: db });
 }
 
-function patternAddress(ctx: ServiceContext, input: unknown): [string, string] {
+function patternAddress(ctx: ServiceContext, input: unknown): [string, unknown] {
   const pattern = text(input, '*');
   if (!pattern.startsWith('@')) return [ctx.catalog(), pattern];
   const separator = pattern.indexOf('#');
@@ -79,12 +80,12 @@ export async function initializeCatalog(ctx: ServiceContext): Promise<void> {
 export function registerCatalogs(registry: Registry): void {
   register(registry, ['create_catalog'], true, async (ctx, args) => {
     const catalog = { ...object(object(args[0]).catalog) };
-    const name = ctx.catalog(catalog.name);
+    const name = normalized(catalog.name, 'catalog');
     if (await ctx.tx.get(key('catalog', name))) fail('AlreadyExistsException', 'Catalog ' + name + ' already exists');
-    const location = text(catalog.locationUri);
+    const location = ctx.location(catalog.locationUri);
     if (!location) fail('InvalidObjectException', 'A catalog location is required');
-    await ctx.mkdir(location);
     catalog.name = name;
+    catalog.locationUri = location;
     catalog.createTime = ctx.now();
     await ctx.tx.put(key('catalog', name), catalog);
     await ctx.tx.put(key('database', name, 'default'), {
@@ -92,6 +93,7 @@ export function registerCatalogs(registry: Registry): void {
       description: 'Default database for catalog ' + name, createTime: ctx.now(), type: 1,
     });
     await ctx.event('CREATE_CATALOG', name, '', '', { catalogObj: catalog });
+    await ctx.mkdir(location);
   });
   register(registry, ['get_catalog'], false, async (ctx, args) => ({
     catalog: await ctx.requireCatalog(ctx.catalog(object(args[0]).name)),
@@ -107,7 +109,7 @@ export function registerCatalogs(registry: Registry): void {
     if (ctx.catalog(updated.name) !== name) fail('InvalidOperationException', "A catalog's name cannot be changed");
     const catalog = { ...old };
     for (const field of ['description', 'locationUri']) {
-      if (text(updated[field])) catalog[field] = updated[field];
+      if (text(updated[field])) catalog[field] = field === 'locationUri' ? ctx.location(updated[field]) : updated[field];
     }
     await ctx.tx.put(key('catalog', name), catalog);
     await ctx.event('ALTER_CATALOG', name, '', '', { oldCatalog: old, newCatalog: catalog });
@@ -130,7 +132,7 @@ export function registerCatalogs(registry: Registry): void {
       fail('InvalidOperationException', 'The default database contains objects');
     }
     await ctx.tx.delete({ catalog: name });
-    await ctx.effect('delete', text(catalog.locationUri));
+    await ctx.remove(text(catalog.locationUri));
     await ctx.event('DROP_CATALOG', name, '', '', { catalogObj: catalog });
   });
   register(registry, ['create_database', 'create_database_req'], true, async (ctx, args) => {
@@ -149,7 +151,7 @@ export function registerCatalogs(registry: Registry): void {
   register(registry, ['get_databases', 'get_all_databases', 'get_databases_req'], false, async (ctx, args) => {
     const req = typeof args[0] === 'object' ? object(args[0]) : undefined;
     const [catalog, pattern] = req
-      ? [ctx.catalog(req.catalogName), text(req.pattern, '*')]
+      ? [ctx.catalog(req.catalogName), req.pattern]
       : patternAddress(ctx, args[0]);
     await ctx.requireCatalog(catalog);
     const rows = await ctx.tx.list<StructValue>({ kind: 'database', catalog });
@@ -169,7 +171,8 @@ export function registerCatalogs(registry: Registry): void {
     const old = await ctx.requireDatabase(catalog, database);
     const db = { ...old, parameters: updated.parameters ?? {}, ownerName: updated.ownerName };
     for (const field of ['description', 'locationUri', 'managedLocationUri', 'ownerType']) {
-      if (updated[field] !== undefined && updated[field] !== '') (db as StructValue)[field] = updated[field];
+      if (updated[field] === undefined || updated[field] === '') continue;
+      (db as StructValue)[field] = field.endsWith('LocationUri') || field === 'locationUri' ? ctx.location(updated[field]) : updated[field];
     }
     await ctx.tx.put(key('database', catalog, database), db);
     await ctx.event('ALTER_DATABASE', catalog, database, '', { dbObjBefore: old, dbObjAfter: db });
@@ -182,7 +185,7 @@ export function registerCatalogs(registry: Registry): void {
       return (await ctx.tx.list<StructValue>({ kind: 'connector', catalog })).map(row => text(row.value.name));
     }
     const connector = req.connector ?? req.newConnector;
-    const name = ctx.database(req.name ?? req.connectorName ?? (connector ? object(connector).name : undefined));
+    const name = normalized(req.name ?? req.connectorName ?? (connector ? object(connector).name : undefined), 'connector');
     const address = key('connector', catalog, '', '', name);
     const old = await ctx.tx.get<StructValue>(address);
     if (ctx.method === 'create_dataconnector_req') {

@@ -246,6 +246,11 @@ async function writeStats(
   }
   await updateAccuracy(ctx, catalog, db, table, part, updated);
   await updateState();
+  const changed = part ? await ctx.tx.get<StructValue>(key('partition', catalog, db, table, part)) : await ctx.requireTable(catalog, db, table);
+  await ctx.event(part ? 'UPDATE_PART_COL_STAT_EVENT' : 'UPDATE_TBL_COL_STAT_EVENT', catalog, db, table, {
+    statistics: { ...value, statsObj: updated.map(name => byName.get(name)!) }, writeId,
+    parameters: changed?.parameters, tableObj: part ? tbl : changed, ...(part ? { partVals: array(changed?.values) } : {}),
+  });
 }
 
 function statisticsForResponse(stat: StructValue, config: Record<string, string>): StructValue {
@@ -448,7 +453,6 @@ export function registerStatistics(registry: Registry): void {
     }
     const cols = req ? array<string>(req.col_names) : [text(partition ? args[3] : args[2])].filter(Boolean);
     const engine = text(req?.engine ?? (partition ? args[4] : args[3]), 'hive');
-    let changed = false;
     for (const raw of names) {
       const part = raw ? await partName(ctx, catalog, db, table, raw) : '';
       const address = statsKey(catalog, db, table, part, engine);
@@ -458,7 +462,6 @@ export function registerStatistics(registry: Registry): void {
       const previous = array<StructValue>(stats.statsObj);
       const remaining = wanted.size ? previous.filter(s => !wanted.has(text(s.colName).toLowerCase())) : [];
       const removed = previous.filter(s => !remaining.includes(s)).map(s => text(s.colName).toLowerCase());
-      changed ||= removed.length > 0;
       if (!remaining.length && !part) await ctx.tx.delete(address);
       else if (!part) await ctx.tx.put(address, { ...stats, statsObj: remaining });
       else {
@@ -475,9 +478,15 @@ export function registerStatistics(registry: Registry): void {
         const retained = new Set(otherStats.flatMap(value => array<StructValue>(value.statsObj))
           .map(stat => text(stat.colName).toLowerCase()));
         await updateAccuracy(ctx, catalog, db, table, part, [], removed.filter(name => !retained.has(name)));
+        const values = part ? array((await ctx.tx.get<StructValue>(key('partition', catalog, db, table, part)))?.values) : [];
+        for (const colName of removed) {
+          await ctx.event(part ? 'DELETE_PART_COL_STAT_EVENT' : 'DELETE_TBL_COL_STAT_EVENT', catalog, db, table, {
+            database: db, colName, ...(part ? { partName: part, partValues: values } : {}),
+          });
+        }
       }
     }
-    return changed;
+    return true;
   });
   register(registry, ['update_transaction_statistics'], true, async (ctx, args) => {
     const req = object(args[0]);

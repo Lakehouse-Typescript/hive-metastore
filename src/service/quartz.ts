@@ -33,7 +33,7 @@ function field(source: string, min: number, max: number, kind: string): Field {
       const last = /^L(?:-(\d+))?$/.exec(item);
       if (last) {
         const offset = Number(last[1] ?? 0);
-        if (offset > 30) return invalid();
+        if (offset > 30 || last[1] !== undefined && offset < 1) return invalid();
         result.last.push(offset);
         continue;
       }
@@ -53,12 +53,13 @@ function field(source: string, min: number, max: number, kind: string): Field {
     const stepParts = item.split('/');
     if (stepParts.length > 2) return invalid();
     const step = stepParts[1] === undefined ? 1 : /^\d+$/.test(stepParts[1]) ? Number(stepParts[1]) : 0;
-    if (!Number.isSafeInteger(step) || step < 1 || step > max - min + 1) return invalid();
+    if (!Number.isSafeInteger(step) || step < 1 || step > max) return invalid();
     const range = stepParts[0]!.split('-');
     if (range.length > 2) return invalid();
-    const start = range[0] === '*' ? min : number(range[0]!);
+    const start = range[0] === '*' || stepParts.length > 1 && item.startsWith('/') ? min : number(range[0]!);
     if (range[0] === '*' && range.length > 1) return invalid();
     const end = range[1] !== undefined ? number(range[1]) : range[0] === '*' || stepParts.length > 1 ? max : start;
+    if (end < start && kind === 'year') return invalid();
     const width = max - min + 1;
     const length = end >= start ? end - start + 1 : max - start + 1 + end - min + 1;
     for (let n = 0; n < length; n += step) result.values.add(min + (start - min + n) % width);
@@ -97,14 +98,15 @@ export function nextQuartzTime(expression: string, after: number): number | unde
     const month = field(parts[4]!, 1, 12, 'month');
     const weeks = field(parts[5]!, 1, 7, 'weekday');
     const years = field(parts[6] ?? '*', 1970, 2099, 'year');
-    if (days.unspecified && weeks.unspecified) throw new Error('Both day fields are unspecified');
+    if (days.unspecified === weeks.unspecified) throw new Error('Exactly one day field must be ?');
     const hourValues = [...hours.values].sort((a, b) => a - b);
     const minuteValues = [...minutes.values].sort((a, b) => a - b);
     const secondValues = [...seconds.values].sort((a, b) => a - b);
     const start = new Date(after * 1000);
     if (!Number.isFinite(start.getTime())) throw new Error('Invalid time');
     let date = Date.UTC(start.getFullYear(), start.getMonth(), start.getDate());
-    const end = Date.UTC(2100, 0, 1);
+    // The metastore interface holds times as 32-bit seconds, which end in January 2038.
+    const end = Date.UTC(2038, 0, 19);
     for (; date < end; date += 86_400_000) {
       const day = new Date(date), y = day.getUTCFullYear(), m = day.getUTCMonth(), d = day.getUTCDate();
       if (!years.values.has(y) || !month.values.has(m + 1) || !dayMatches(d, m, y, days, weeks)) continue;

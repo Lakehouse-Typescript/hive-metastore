@@ -25,7 +25,7 @@ for (const protocol of ['binary', 'compact']) for (const transport of ['buffered
     await client.call('append_partition', 'analytics', 'events', ['a/b']);
     assert.deepEqual(await client.call('get_partition_names', 'analytics', 'events', -1),
       ['day=2026-12-16', 'day=2026-12-17', 'day=a%2Fb']);
-    assert.match((await client.call('get_partition_by_name', 'analytics', 'events', 'day=a%2Fb')).sd.location, /a%252Fb$/);
+    assert.match((await client.call('get_partition_by_name', 'analytics', 'events', 'day=a%2Fb')).sd.location, /day=a%2Fb$/);
     assert.equal((await client.call('get_partitions_by_filter', 'analytics', 'events', "day >= '2026-12-17'", -1)).length, 2);
     assert.equal((await client.call('get_partitions_by_names_req', {
       db_name: 'analytics', tbl_name: 'events', names: ['day=a%2Fb'],
@@ -64,7 +64,7 @@ test('catalogs, table alteration and filtering', async t => {
   assert.equal((await call('get_catalog', { name: 'other' })).catalog.name, 'other');
 });
 
-test('partition specs group descriptors and round-trip escaped locations', async t => {
+test('partition specs group descriptors and round-trip special locations', async t => {
   const { server: c } = await fixture(t);
   await seed(c);
   const first = await c.call('append_partition', 'analytics', 'events', ['a/b']);
@@ -97,10 +97,15 @@ test('batch changes roll back metadata on failure', async t => {
   await assert.rejects(call('add_partitions', [
     { dbName: 'analytics', tableName: 'events', values: ['one'] },
     { dbName: 'analytics', tableName: 'events', values: ['one'] },
+  ]), hasType('MetaException'));
+  await call('append_partition', 'analytics', 'events', ['two']);
+  await assert.rejects(call('add_partitions', [
+    { dbName: 'analytics', tableName: 'events', values: ['one'] },
+    { dbName: 'analytics', tableName: 'events', values: ['two'] },
   ]), hasType('AlreadyExistsException'));
-  assert.deepEqual(await call('get_partition_names', 'analytics', 'events', -1), []);
+  assert.deepEqual(await call('get_partition_names', 'analytics', 'events', -1), ['day=two']);
   const events = await call('get_next_notification', { lastEvent: 0n });
-  assert.equal(events.events.some(e => e.eventType === 'ADD_PARTITION'), false);
+  assert.equal(events.events.filter(e => e.eventType === 'ADD_PARTITION').length, 1);
 });
 
 test('partition expression drops are atomic and respect archive protection', async t => {

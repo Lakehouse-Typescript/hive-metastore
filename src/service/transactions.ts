@@ -1,5 +1,6 @@
 import type { StructValue } from '../protocol/schema-types.js';
-import { enqueueCompaction } from './compactions.js';
+import { wasOmitted } from '../protocol/thrift.js';
+import { commitCompactionEvent, enqueueCompaction } from './compactions.js';
 import { childLocation } from './warehouse.js';
 import { recordAcidWrite } from './acid.js';
 import {
@@ -12,20 +13,32 @@ type Txn = {
   startedTime: bigint; lastHeartbeatTime: bigint; heartbeatCount: number;
   snapshotCommit: bigint; conflictTxn?: bigint; txnType: number;
   replPolicy?: string; sourceTxnId?: bigint;
+  /** The lowest open transaction when this one began, which bounds what its snapshot can ask about. */
+  minOpen?: bigint;
+  closedTime?: bigint;
+  /** An aborted transaction that wrote nothing, so no reader needs to know about it. */
+  empty?: boolean;
 };
+type Committed = { closedTime: bigint };
 type Component = {
   catalog: string; dbname: string; tablename?: string; partitionname?: string;
   type: number; level: number; operationType?: number;
+  /** The client names the partitions it writes later, with add_dynamic_partitions. */
+  dynamic?: boolean;
 };
 type Lock = {
   id: bigint; txnid: bigint; state: number; components: Component[];
   user: string; hostname: string; agentInfo: string; lastheartbeat: bigint; acquiredat?: bigint;
+  /** The component that has to wait, and the lock and component that hold it up. */
+  blockedBy?: { component: number; lock: bigint; by: number };
 };
 type Mapping = { txnId: bigint; writeId: bigint };
 type Write = Component & { txnId: bigint; commitId: bigint; writeId?: bigint };
 
 function idKey(id: bigint): string { return id.toString().padStart(20, '0'); }
 function txnKey(id: bigint) { return key('txn', '', '', '', idKey(id)); }
+function abortedKey(id: bigint) { return key('abortedTxn', '', '', '', idKey(id)); }
+function committedKey(id: bigint) { return key('committedTxn', '', '', '', idKey(id)); }
 function lockKey(id: bigint) { return key('lock', '', '', '', idKey(id)); }
 function replayKey(policy: string, source: bigint) {
   return key('replTxn', '', '', '', JSON.stringify([policy, source.toString()]));
@@ -78,7 +91,7 @@ async function allocationEvent(
   ctx: ServiceContext, catalog: string, db: string, table: string, mappings: Mapping[],
 ): Promise<void> {
   if (!mappings.length) return;
-  await ctx.event('ALLOC_WRITE_ID', catalog, db, table, {
+  await ctx.event('ALLOC_WRITE_ID_EVENT', catalog, db, table, {
     dbName: db, tableName: table, txnIdList: mappings.map(mapping => mapping.txnId),
     writeIdList: mappings.map(mapping => mapping.writeId),
   });
@@ -99,45 +112,141 @@ export async function relocateTableLocks(
 }
 
 async function txn(ctx: ServiceContext, id: bigint, requireOpen = true): Promise<Txn> {
-  const value = await ctx.tx.get<Txn>(txnKey(id));
-  if (!value) return fail('NoSuchTxnException', 'Transaction ' + id + ' does not exist');
-  if (requireOpen && value.state !== 3) return fail('TxnAbortedException', 'Transaction ' + id + ' is no longer open');
+  let value = await ctx.tx.get<Txn>(txnKey(id)) ?? await ctx.tx.get<Txn>(abortedKey(id));
+  if (!value) {
+    const committed = await ctx.tx.get<Committed>(committedKey(id));
+    if (!committed) return fail('NoSuchTxnException', 'Transaction ' + id + ' does not exist');
+    value = {
+      id, state: 1, user: '', hostname: '', agentInfo: '', startedTime: 0n, lastHeartbeatTime: 0n,
+      heartbeatCount: 0, snapshotCommit: 0n, txnType: 0, closedTime: committed.closedTime,
+    };
+  }
+  if (requireOpen && value.state === 1) fail('NoSuchTxnException', 'Transaction ' + id + ' is already committed');
+  if (requireOpen && value.state !== 3) fail('TxnAbortedException', 'Transaction ' + id + ' is already aborted');
   return value;
 }
 
-async function release(ctx: ServiceContext, id: bigint, abortedOutsideReplay = false): Promise<void> {
-  const value = await ctx.tx.get<Txn>(txnKey(id));
-  if (value?.replPolicy && value.sourceTxnId !== undefined) {
-    await ctx.tx.delete(replayKey(value.replPolicy, value.sourceTxnId));
-    if (abortedOutsideReplay) {
-      const db = value.replPolicy.split('.')[0]!.toLowerCase();
-      const address = key('database', ctx.catalog(), db);
-      const database = await ctx.tx.get<StructValue>(address);
-      if (database) await ctx.tx.put(address, {
-        ...database, parameters: { ...(database.parameters ? object(database.parameters) : {}), 'repl.incompatible': 'true' },
-      });
+async function markAborted(ctx: ServiceContext, value: Txn): Promise<void> {
+  const writes = await ctx.listKeys({ kind: 'writeMapping', key: idKey(value.id) });
+  await ctx.tx.delete(txnKey(value.id));
+  await ctx.tx.put(abortedKey(value.id), { ...value, state: 2, closedTime: BigInt(Date.now()), empty: !writes.length });
+}
+
+/** Keeps open, aborted and committed transactions apart, so that no request reads the whole history. */
+export async function initializeTransactions(ctx: ServiceContext): Promise<void> {
+  const layout = key('system', '', '', '', 'transactionLayout');
+  if (await ctx.tx.get(layout)) return;
+  for (const { key: address, value } of await ctx.tx.list<Txn>({ kind: 'txn' })) {
+    if (value.state === 1) {
+      await ctx.tx.delete(address);
+      await ctx.tx.put(committedKey(value.id), { closedTime: value.lastHeartbeatTime });
+    } else if (value.state === 2) await markAborted(ctx, value);
+  }
+  for (const row of await ctx.tx.list<Write>({ kind: 'writeCommit' })) {
+    if (row.value.operationType === 2) await ctx.tx.delete(row.key);
+  }
+  await ctx.tx.put(layout, { version: 1 });
+}
+
+const retention = 86_400_000n;
+
+/**
+ * Forgets transactions that closed over a day ago and that no open transaction can still ask about.
+ * Returns whether more of them remain.
+ */
+export async function pruneTransactions(ctx: ServiceContext, limit = 100): Promise<boolean> {
+  const cutoff = BigInt(Date.now()) - retention;
+  let bound: bigint | undefined;
+  for (const { value } of await ctx.tx.list<Txn>({ kind: 'txn' })) {
+    const first = value.minOpen ?? 0n;
+    if (bound === undefined || first < bound) bound = first;
+  }
+  for (const { key: address, value } of await ctx.tx.list<Txn>({ kind: 'abortedTxn' })) {
+    if (value.empty && (value.closedTime ?? value.lastHeartbeatTime) < cutoff) await ctx.tx.delete(address);
+  }
+  const scope = { kind: 'committedTxn', catalog: '', database: '', table: '' }, pruned = new Set<string>();
+  for (const { key: address, value } of await ctx.listAfter<Committed>(scope, '', limit)) {
+    const id = BigInt(address.key);
+    if (value.closedTime >= cutoff || bound !== undefined && id >= bound) break;
+    for (const row of await ctx.tx.list<Mapping>({ kind: 'writeMapping', key: address.key })) {
+      const highest = key('writePruned', row.key.catalog, row.key.database, row.key.table);
+      const previous = (await ctx.tx.get<{ writeId: bigint }>(highest))?.writeId ?? 0n;
+      if (row.value.writeId > previous) await ctx.tx.put(highest, { writeId: row.value.writeId });
+      await ctx.tx.delete(row.key);
+    }
+    await ctx.tx.delete(address);
+    pruned.add(id.toString());
+  }
+  if (pruned.size) {
+    for (const address of await ctx.listKeys({ kind: 'writeNotification' })) {
+      if (!address.database && pruned.has((JSON.parse(address.key) as string[])[0]!)) await ctx.tx.delete(address);
     }
   }
-  for (const row of await ctx.tx.list<Lock>({ kind: 'lock' })) {
-    if (row.value.txnid === id) await ctx.tx.delete(row.key);
+  return pruned.size === limit;
+}
+
+/** Forgets the writes a finished compaction has merged. */
+export async function pruneCompactedWrites(
+  ctx: ServiceContext, catalog: string, database: string, table: string, partition: string, highest: bigint,
+): Promise<void> {
+  const open = (await ctx.tx.list<Txn>({ kind: 'txn' })).map(row => row.value);
+  for (const row of await ctx.tx.list<Write>({ kind: 'writeCommit', catalog, database, table })) {
+    const write = row.value;
+    if ((write.partitionname ?? '') === partition && write.writeId !== undefined && write.writeId <= highest &&
+        open.every(value => write.commitId <= value.snapshotCommit)) await ctx.tx.delete(row.key);
   }
-  for (const row of await ctx.tx.list<{ txnId: bigint }>({ kind: 'rebuildLock' })) {
-    if (row.value.txnId === id) await ctx.tx.delete(row.key);
-  }
-  for (const row of await ctx.tx.list<StructValue>({ kind: 'dynamicParts', key: idKey(id) })) {
+  const definition = await ctx.tx.get<StructValue>(key('table', catalog, database, table));
+  // An aborted transaction can have written to other partitions, whose files this compaction did not clean.
+  if (!definition || array(definition.partitionKeys).length) return;
+  for (const row of await ctx.tx.list<Mapping>({ kind: 'writeMapping', catalog, database, table })) {
+    const value = await ctx.tx.get<Txn>(abortedKey(row.value.txnId));
+    if (!value || row.value.writeId > highest) continue;
     await ctx.tx.delete(row.key);
+    if (!(await ctx.listKeys({ kind: 'writeMapping', key: row.key.key })).length) {
+      await ctx.tx.put(abortedKey(value.id), { ...value, empty: true });
+    }
   }
 }
 
-export async function expireTransactions(ctx: ServiceContext): Promise<void> {
+async function release(ctx: ServiceContext, values: Txn[], abortedOutsideReplay = false): Promise<void> {
+  if (!values.length) return;
+  const ids = new Set(values.map(value => value.id));
+  for (const value of values) {
+    if (value.replPolicy && value.sourceTxnId !== undefined) {
+      await ctx.tx.delete(replayKey(value.replPolicy, value.sourceTxnId));
+      if (abortedOutsideReplay) {
+        const db = value.replPolicy.split('.')[0]!.toLowerCase();
+        const address = key('database', ctx.catalog(), db);
+        const database = await ctx.tx.get<StructValue>(address);
+        if (database) await ctx.tx.put(address, {
+          ...database, parameters: { ...(database.parameters ? object(database.parameters) : {}), 'repl.incompatible': 'true' },
+        });
+      }
+    }
+    await ctx.tx.delete({ kind: 'dynamicParts', key: idKey(value.id) });
+    await ctx.tx.delete({ kind: 'writeHistory', key: idKey(value.id) });
+  }
+  for (const row of await ctx.tx.list<Lock>({ kind: 'lock' })) {
+    if (ids.has(row.value.txnid)) await ctx.tx.delete(row.key);
+  }
+  for (const row of await ctx.tx.list<{ txnId: bigint }>({ kind: 'rebuildLock' })) {
+    if (ids.has(row.value.txnId)) await ctx.tx.delete(row.key);
+  }
+}
+
+/** Aborts transactions and locks without a recent heartbeat, and returns the lowest open transaction. */
+export async function expireTransactions(ctx: ServiceContext): Promise<bigint | undefined> {
   const now = BigInt(Date.now());
   const timeout = BigInt(ctx.settings.transactionTimeoutMs);
-  for (const row of await ctx.tx.list<Txn>({ kind: 'txn' })) {
-    if (row.value.state === 3 && now - row.value.lastHeartbeatTime > timeout) {
-      await ctx.tx.put(row.key, { ...row.value, state: 2 });
-      await release(ctx, row.value.id, true);
-    }
+  const expired: Txn[] = [];
+  let first: bigint | undefined;
+  for (const { value } of await ctx.tx.list<Txn>({ kind: 'txn' })) {
+    if (now - value.lastHeartbeatTime > timeout) {
+      await markAborted(ctx, value);
+      expired.push(value);
+    } else if (first === undefined || value.id < first) first = value.id;
   }
+  await release(ctx, expired, true);
   for (const row of await ctx.tx.list<Lock>({ kind: 'lock' })) {
     if (row.value.txnid === 0n && now / 1000n - row.value.lastheartbeat > timeout / 1000n) {
       await ctx.tx.delete(row.key);
@@ -146,6 +255,7 @@ export async function expireTransactions(ctx: ServiceContext): Promise<void> {
   for (const row of await ctx.tx.list<{ lastHeartbeat: bigint }>({ kind: 'rebuildLock' })) {
     if (now - row.value.lastHeartbeat > timeout) await ctx.tx.delete(row.key);
   }
+  return first;
 }
 
 function bits(flags: boolean[]): Buffer {
@@ -173,20 +283,52 @@ function conflicts(request: Component, existing: Component): boolean {
   }
 }
 
-async function canAcquire(ctx: ServiceContext, lock: Lock): Promise<boolean> {
+type Blocker = { requested: Component; lock: Lock; component: Component };
+
+async function findBlocker(ctx: ServiceContext, lock: Lock): Promise<Blocker | undefined> {
   for (const row of await ctx.tx.list<Lock>({ kind: 'lock' })) {
     const other = row.value;
     if (other.id >= lock.id || (lock.txnid !== 0n && other.txnid === lock.txnid)) continue;
-    if (lock.components.some(a => other.components.some(b => conflicts(a, b)))) return false;
+    for (const requested of lock.components) {
+      const found = other.components.find(existing => conflicts(requested, existing));
+      if (found) return { requested, lock: other, component: found };
+    }
   }
-  return true;
+  return undefined;
 }
 
-async function acquire(ctx: ServiceContext, lock: Lock): Promise<StructValue> {
-  if (await canAcquire(ctx, lock)) {
+const lockTypes = ['', 'SHARED_READ', 'SHARED_WRITE', 'EXCLUSIVE', 'EXCL_WRITE'];
+
+/** Returns why a request that must not wait is refused. */
+function refusal(request: StructValue, blocker: Blocker): string | undefined {
+  const { requested, lock, component: held } = blocker;
+  const holder = 'lockid:' + lock.id + ' intLockId:' + (lock.components.indexOf(held) + 1) + ' txnid:' + lock.txnid +
+    ' db:' + held.dbname + ' table:' + (held.tablename ?? null) + ' partition:' + (held.partitionname ?? null) +
+    ' state:' + (lock.state === 1 ? 'ACQUIRED' : 'WAITING') + ' type:' + lockTypes[held.type];
+  if (request.zeroWaitReadEnabled && requested.type === 1) {
+    return 'Unable to acquire read lock due to an existing exclusive lock {' + holder + '}';
+  }
+  if (request.exclusiveCTAS && requested.type === 4) {
+    return 'Failed to initiate a concurrent CTAS operation with the same table name, lockInfo : ' + holder;
+  }
+  return undefined;
+}
+
+async function acquire(ctx: ServiceContext, lock: Lock, request: StructValue = {}): Promise<StructValue> {
+  const blocker = await findBlocker(ctx, lock);
+  if (blocker) {
+    const errorMessage = lock.txnid ? refusal(request, blocker) : undefined;
+    if (errorMessage) return { lockid: lock.id, state: 4, errorMessage };
+    lock.state = 2;
+    lock.blockedBy = {
+      component: lock.components.indexOf(blocker.requested), lock: blocker.lock.id,
+      by: blocker.lock.components.indexOf(blocker.component),
+    };
+  } else {
     lock.state = 1;
+    delete lock.blockedBy;
     lock.acquiredat ??= BigInt(Math.floor(Date.now() / 1000));
-  } else lock.state = 2;
+  }
   await ctx.tx.put(lockKey(lock.id), lock);
   return { lockid: lock.id, state: lock.state };
 }
@@ -198,9 +340,13 @@ function component(ctx: ServiceContext, input: StructValue): Component {
   const table = text(input.tablename).toLowerCase();
   const part = text(input.partitionname);
   if (level >= 2 && !table || level === 3 && !part) fail('MetaException', 'Incomplete lock component');
+  // Older clients do not say whether a table is transactional.
+  const tracked = input.operationType !== undefined &&
+    (input.isTransactional !== false || wasOmitted(input, 'isTransactional'));
   return {
     catalog, dbname: db, type, level, ...(table ? { tablename: table } : {}),
-    ...(part ? { partitionname: part } : {}), ...(input.operationType !== undefined ? { operationType: integer(input.operationType) } : {}),
+    ...(part ? { partitionname: part } : {}), ...(tracked ? { operationType: integer(input.operationType) } : {}),
+    ...(input.isDynamicPartitionWrite ? { dynamic: true } : {}),
   };
 }
 
@@ -217,14 +363,21 @@ function snapshot(value: unknown): { high: bigint; open: Array<[bigint, bigint]>
     if (!a || !/^\d+$/.test(a) || b !== undefined && !/^\d+$/.test(b)) fail('MetaException', 'Invalid transaction snapshot');
     const first = BigInt(a), last = BigInt(b ?? a);
     if (last < first) fail('MetaException', 'Invalid transaction range');
-    return [first, last];
-  });
+    return [first, last] as [bigint, bigint];
+  }).sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
   if (!parts[0] || !/^\d+$/.test(parts[0])) return fail('MetaException', 'Invalid transaction snapshot');
   return { high: BigInt(parts[0]), open: range(parts[2]), aborted: range(parts[3]) };
 }
 
 function inRanges(id: bigint, ranges: Array<[bigint, bigint]>): boolean {
-  return ranges.some(([a, b]) => id >= a && id <= b);
+  let low = 0, high = ranges.length - 1;
+  while (low <= high) {
+    const middle = (low + high) >> 1, [first, last] = ranges[middle]!;
+    if (id < first) high = middle - 1;
+    else if (id > last) low = middle + 1;
+    else return true;
+  }
+  return false;
 }
 
 function writeSnapshot(value: string): { high: bigint; minOpen?: bigint; invalid: Set<bigint>; aborted: Set<bigint> } {
@@ -288,8 +441,8 @@ async function materialization(ctx: ServiceContext, metadata: StructValue, curre
 async function openTransactions(ctx: ServiceContext, info: boolean, exclude: number[] = []): Promise<StructValue> {
   await expireTransactions(ctx);
   const high = await ctx.tx.currentId('txn');
-  const txns = (await ctx.tx.list<Txn>({ kind: 'txn' })).map(row => row.value)
-    .filter(t => t.state !== 1 && !exclude.includes(t.txnType));
+  const txns = [...await ctx.tx.list<Txn>({ kind: 'txn' }), ...await ctx.tx.list<Txn>({ kind: 'abortedTxn' })]
+    .map(row => row.value).filter(t => !exclude.includes(t.txnType)).sort((a, b) => a.id < b.id ? -1 : 1);
   if (info) return {
     txn_high_water_mark: high,
     open_txns: txns.map(({ id, state, user, hostname, agentInfo, heartbeatCount, startedTime, lastHeartbeatTime }) =>
@@ -304,7 +457,9 @@ async function openTransactions(ctx: ServiceContext, info: boolean, exclude: num
 
 async function validWrites(ctx: ServiceContext, req: StructValue): Promise<StructValue> {
   let view = snapshot(req.validTxnList);
-  const txns = new Map((await ctx.tx.list<Txn>({ kind: 'txn' })).map(row => [row.value.id, row.value]));
+  // Without a snapshot from the client, a transaction that is neither open nor aborted has committed.
+  const ids = async (kind: string) => new Set((await ctx.listKeys({ kind })).map(address => BigInt(address.key)));
+  const open = await ids('txn'), abandoned = await ids('abortedTxn');
   if (!view && req.writeId !== undefined) {
     const first = array<string>(req.fullTableNames)[0] ?? '';
     const split = first.lastIndexOf('.');
@@ -314,9 +469,8 @@ async function validWrites(ctx: ServiceContext, req: StructValue): Promise<Struc
       .find(row => row.value.writeId === long(req.writeId));
     if (!mapping) fail('MetaException', 'Invalid write id ' + long(req.writeId) + ' for table ' + first);
     const high = mapping.value.txnId;
-    const prior = [...txns.values()].filter(t => t.id < high);
-    view = { high, open: prior.filter(t => t.state === 3).map(t => [t.id, t.id]),
-      aborted: prior.filter(t => t.state === 2).map(t => [t.id, t.id]) };
+    const prior = (ids: Set<bigint>) => [...ids].filter(id => id < high).map((id): [bigint, bigint] => [id, id]);
+    view = { high, open: prior(open), aborted: prior(abandoned) };
   }
   const result: StructValue[] = [];
   for (const full of array<string>(req.fullTableNames)) {
@@ -327,14 +481,16 @@ async function validWrites(ctx: ServiceContext, req: StructValue): Promise<Struc
       .sort((a, b) => a.writeId < b.writeId ? -1 : a.writeId > b.writeId ? 1 : 0);
     let high = 0n;
     for (const row of rows) if (!view || row.txnId <= view.high) high = row.writeId > high ? row.writeId : high;
+    const pruned = (await ctx.tx.get<{ writeId: bigint }>(key('writePruned', catalog, db, table)))?.writeId ?? 0n;
+    if (high && pruned > high) high = pruned;
     if (!high) high = await ctx.tx.currentId(writeIdSequence(catalog, db, table));
     const invalid: bigint[] = [], aborted: boolean[] = [];
     let minOpen: bigint | undefined;
-    let foundValid = false;
+    let foundValid = pruned > 0n;
     for (const row of rows) {
       if (row.writeId > high) continue;
       const state = view ? (row.txnId > view.high || inRanges(row.txnId, view.open) ? 3
-        : inRanges(row.txnId, view.aborted) ? 2 : 1) : txns.get(row.txnId)?.state ?? 3;
+        : inRanges(row.txnId, view.aborted) ? 2 : 1) : open.has(row.txnId) ? 3 : abandoned.has(row.txnId) ? 2 : 1;
       if (state === 1) { foundValid = true; continue; }
       invalid.push(row.writeId);
       aborted.push(state === 2);
@@ -353,9 +509,45 @@ async function validWrites(ctx: ServiceContext, req: StructValue): Promise<Struc
   return { tblValidWriteIds: result };
 }
 
+/** Lists the tables and partitions that an open transaction has said it writes. */
+async function plannedWrites(ctx: ServiceContext, id: bigint): Promise<Component[]> {
+  const locks = (await ctx.tx.list<Lock>({ kind: 'lock' })).filter(row => row.value.txnid === id);
+  const dynamic = (await ctx.tx.list<StructValue>({ kind: 'dynamicParts', key: idKey(id) }))
+    .flatMap(row => array<string>(row.value.partitionnames).map((partitionname): Component => ({
+      catalog: row.key.catalog, dbname: row.key.database, tablename: row.key.table, partitionname,
+      type: 3, level: 3, operationType: integer(row.value.operationType),
+    })));
+  return [...locks.flatMap(row => row.value.components).filter(c => !c.dynamic), ...dynamic]
+    .filter(c => c.operationType === 2 || c.operationType === 3 || c.operationType === 4);
+}
+
+/** Finds the latest update or delete that committed after this transaction began and touched the same rows. */
+async function conflictingWrite(ctx: ServiceContext, value: Txn, components: Component[]): Promise<Write | undefined> {
+  const writes = components.filter(c => c.operationType !== 2);
+  const scopes = new Map<string, { catalog: string; database: string; table?: string }>();
+  for (const write of writes) {
+    const scope = { catalog: write.catalog, database: write.dbname };
+    // A write to a whole database overlaps each of its tables, and the reverse.
+    for (const table of write.tablename ? [write.tablename, ''] : [undefined]) {
+      scopes.set(JSON.stringify([scope.catalog, scope.database, table]), { ...scope, ...(table === undefined ? {} : { table }) });
+    }
+  }
+  const after = idKey(value.snapshotCommit + 1n);
+  let latest: Write | undefined;
+  for (const { catalog, database, table } of scopes.values()) {
+    const rows = table === undefined ? await ctx.tx.list<Write>({ kind: 'writeCommit', catalog, database })
+      : await ctx.listAfter<Write>({ kind: 'writeCommit', catalog, database, table }, after, 1_000_000);
+    for (const { value: write } of rows) {
+      if (write.commitId > value.snapshotCommit && write.operationType !== 2 && (!latest || write.txnId > latest.txnId) &&
+          writes.some(planned => overlap(planned, write))) latest = write;
+    }
+  }
+  return latest;
+}
+
 export function registerTransactions(registry: Registry): void {
   register(registry, ['open_txns'], true, async (ctx, args) => {
-    await expireTransactions(ctx);
+    const lowest = await expireTransactions(ctx);
     const req = object(args[0]);
     const count = integer(req.num_txns);
     if (count < 1 || count > 100_000) fail('MetaException', 'Invalid transaction count');
@@ -382,7 +574,7 @@ export function registerTransactions(registry: Registry): void {
       await ctx.tx.put(txnKey(id), {
         id, state: 3, user: text(req.user), hostname: text(req.hostname),
         agentInfo: text(req.agentInfo, 'Unknown'), startedTime: now, lastHeartbeatTime: now,
-        heartbeatCount: 0, snapshotCommit, txnType: integer(req.txn_type),
+        heartbeatCount: 0, snapshotCommit, minOpen: lowest ?? first, txnType: integer(req.txn_type),
         ...(replay ? { replPolicy: policy, sourceTxnId: sources[i]! } : {}),
       });
       if (replay) await ctx.tx.put(replayKey(policy, sources[i]!), { txnId: id });
@@ -408,7 +600,12 @@ export function registerTransactions(registry: Registry): void {
       ids = [target];
     }
     const values: Txn[] = [];
-    for (const id of ids) {
+    for (const id of new Set(ids)) {
+      if (ctx.method === 'abort_txns') {
+        const open = await ctx.tx.get<Txn>(txnKey(id));
+        if (open) values.push(open);
+        continue;
+      }
       const value = await txn(ctx, id, false);
       if (value.state === (ctx.method === 'commit_txn' ? 1 : 2)) continue;
       if (value.state !== 3) await txn(ctx, id);
@@ -416,22 +613,16 @@ export function registerTransactions(registry: Registry): void {
     }
     for (const value of values) {
       if (ctx.method === 'commit_txn') {
-        const locks = (await ctx.tx.list<Lock>({ kind: 'lock' })).map(r => r.value).filter(l => l.txnid === value.id);
-        const dynamic = (await ctx.tx.list<StructValue>({ kind: 'dynamicParts', key: idKey(value.id) }))
-          .flatMap(row => array<string>(row.value.partitionnames).map(partitionname => ({
-            catalog: row.key.catalog, dbname: row.key.database, tablename: row.key.table, partitionname,
-            type: 3, level: 3, operationType: integer(row.value.operationType),
-          })));
-        const writes = [...locks.flatMap(l => l.components), ...dynamic]
-          .filter(c => c.operationType === 2 || c.operationType === 3 || c.operationType === 4);
-        const committed = await ctx.tx.list<Write>({ kind: 'writeCommit' });
-        const conflict = !replay && committed.find(row => row.value.commitId > value.snapshotCommit &&
-          row.value.operationType !== 2 && writes.some(c => c.operationType !== 2 && overlap(c, row.value)));
+        const writes = await plannedWrites(ctx, value.id);
+        // A client with exclusive write locks has already asked for conflicts after it got them. Clients from before
+        // Hive 4 do not send this field and rely on the check.
+        const exclusive = req.exclWriteEnabled === true && !wasOmitted(req, 'exclWriteEnabled');
+        const conflict = replay || exclusive ? undefined : await conflictingWrite(ctx, value, writes);
         if (conflict) {
-          await ctx.tx.put(txnKey(value.id), { ...value, state: 2, conflictTxn: conflict.value.txnId });
+          await markAborted(ctx, { ...value, conflictTxn: conflict.txnId });
           await transactionEvent(ctx, 'ABORT_TXN', value);
-          await release(ctx, value.id, true);
-          return new CommittedFailure('TxnAbortedException', 'Transaction conflicts with ' + conflict.value.txnId);
+          await release(ctx, [value], true);
+          return new CommittedFailure('TxnAbortedException', 'Transaction conflicts with ' + conflict.txnId);
         }
         const commitId = await ctx.tx.nextId('commit');
         await commitMetadata(ctx, req);
@@ -442,11 +633,6 @@ export function registerTransactions(registry: Registry): void {
             const tbl = await ctx.requireTable(catalog, db, table);
             const partition = part ? await ctx.tx.get<StructValue>(key('partition', catalog, db, table, part)) : undefined;
             if (part && !partition) fail('MetaException', 'Partition ' + part + ' does not exist');
-            await ctx.tx.put(key('writeCommit', catalog, db, table,
-              idKey(commitId) + ':' + await ctx.tx.nextId('writeCommitEntry')), {
-              catalog, dbname: db, tablename: table, ...(part ? { partitionname: part } : {}),
-              type: 3, level: part ? 3 : 2, operationType: 2, txnId: value.id, commitId, writeId: long(info.writeId),
-            });
             const root = text(object(partition?.sd ?? tbl.sd).location);
             const files = text(info.files).split(/\s*\]\s*/).filter(Boolean).map(file => {
               const [source, , , subdir] = file.split('#');
@@ -458,6 +644,8 @@ export function registerTransactions(registry: Registry): void {
           }
         }
         for (const c of writes) {
+          // Inserts never conflict and never change the rows a materialized view read.
+          if (c.operationType === 2) continue;
           const mapping = c.tablename ? await ctx.tx.get<Mapping>(
             key('writeMapping', c.catalog, c.dbname, c.tablename, idKey(value.id)),
           ) : undefined;
@@ -466,14 +654,16 @@ export function registerTransactions(registry: Registry): void {
             ...c, txnId: value.id, commitId, ...(mapping ? { writeId: mapping.writeId } : {}),
           });
         }
-        await ctx.tx.put(txnKey(value.id), { ...value, state: 1 });
+        await ctx.tx.delete(txnKey(value.id));
+        await ctx.tx.put(committedKey(value.id), { closedTime: BigInt(Date.now()) });
         if (!(text(req.replPolicy) && integer(req.txn_type) === 0)) await transactionEvent(ctx, 'COMMIT_TXN', value);
+        if (value.txnType === 3 || value.txnType === 6) await commitCompactionEvent(ctx, value.id);
       } else {
-        await ctx.tx.put(txnKey(value.id), { ...value, state: 2 });
+        await markAborted(ctx, value);
         if (!(text(req.replPolicy) && integer(req.txn_type) === 0)) await transactionEvent(ctx, 'ABORT_TXN', value);
       }
-      await release(ctx, value.id, ctx.method !== 'commit_txn' && !replay);
     }
+    await release(ctx, values, ctx.method !== 'commit_txn' && !replay);
   });
   register(registry, ['lock'], true, async (ctx, args) => {
     await expireTransactions(ctx);
@@ -486,7 +676,7 @@ export function registerTransactions(registry: Registry): void {
       user: text(req.user), hostname: text(req.hostname), agentInfo: text(req.agentInfo),
       lastheartbeat: BigInt(Math.floor(Date.now() / 1000)),
     };
-    return acquire(ctx, lock);
+    return acquire(ctx, lock, req);
   });
   register(registry, ['check_lock', 'unlock', 'heartbeat'], true, async (ctx, args) => {
     await expireTransactions(ctx);
@@ -499,6 +689,8 @@ export function registerTransactions(registry: Registry): void {
     if (!id && ctx.method === 'heartbeat') return;
     const address = lockKey(id);
     const lock = await ctx.tx.get<Lock>(address);
+    // A lock can expire before its owner releases it.
+    if (!lock && ctx.method === 'unlock') return;
     if (!lock) fail('NoSuchLockException', 'Lock ' + id + ' does not exist');
     if (ctx.method === 'unlock') {
       if (lock.txnid && lock.state === 1) fail('TxnOpenException', 'Lock belongs to an open transaction');
@@ -516,7 +708,8 @@ export function registerTransactions(registry: Registry): void {
     const locks: StructValue[] = [];
     for (const row of await ctx.tx.list<Lock>({ kind: 'lock' })) {
       const lock = row.value;
-      for (const c of lock.components) {
+      if (long(req.txnid) && long(req.txnid) !== lock.txnid) continue;
+      for (const [index, c] of lock.components.entries()) {
         if (req.dbname && text(req.dbname).toLowerCase() !== c.dbname ||
             req.tablename && text(req.tablename).toLowerCase() !== c.tablename ||
             req.partname && req.partname !== c.partitionname) continue;
@@ -524,7 +717,9 @@ export function registerTransactions(registry: Registry): void {
           lockid: lock.id, dbname: c.dbname, tablename: c.tablename, partname: c.partitionname,
           state: lock.state, type: c.type, txnid: lock.txnid, lastheartbeat: lock.lastheartbeat,
           acquiredat: lock.acquiredat, user: lock.user, hostname: lock.hostname, agentInfo: lock.agentInfo,
-          heartbeatCount: 0,
+          heartbeatCount: 0, lockIdInternal: BigInt(index + 1),
+          ...(lock.blockedBy?.component === index
+            ? { blockedByExtId: lock.blockedBy.lock, blockedByIntId: BigInt(lock.blockedBy.by + 1) } : {}),
         });
       }
     }
@@ -537,8 +732,7 @@ export function registerTransactions(registry: Registry): void {
     const aborted = new Set<bigint>(), nosuch = new Set<bigint>();
     for (let id = min; id <= max; id++) {
       const value = await ctx.tx.get<Txn>(txnKey(id));
-      if (!value || value.state === 1) nosuch.add(id);
-      else if (value.state === 2) aborted.add(id);
+      if (!value) (await ctx.tx.get(abortedKey(id)) ? aborted : nosuch).add(id);
       else await ctx.tx.put(txnKey(id), { ...value, lastHeartbeatTime: BigInt(Date.now()), heartbeatCount: value.heartbeatCount + 1 });
     }
     return { aborted, nosuch };
@@ -546,8 +740,8 @@ export function registerTransactions(registry: Registry): void {
   register(registry, ['allocate_table_write_ids'], true, async (ctx, args) => {
     await expireTransactions(ctx);
     const req = object(args[0]);
+    // Hive allocates the write id of CREATE TABLE AS SELECT before it creates the table.
     const [catalog, db, table] = tableAddress(ctx, req.dbName, req.tableName);
-    await ctx.requireTable(catalog, db, table);
     const policy = text(req.replPolicy);
     let ids = array<bigint>(req.txnIds);
     let firstSourceWriteId = 0n;
@@ -590,6 +784,7 @@ export function registerTransactions(registry: Registry): void {
         const next = firstSourceWriteId - 1n;
         if (next < current && !ctx.tx.setId) fail('MetaException', 'The metadata store must support replaying older write ids');
         await ctx.tx.delete({ kind: 'writeMapping', catalog, database: db, table });
+        await ctx.tx.delete({ kind: 'writePruned', catalog, database: db, table });
         if (next < current) await ctx.tx.setId!(seq, next);
         else await ctx.tx.seedId(seq, next);
       }
@@ -616,8 +811,11 @@ export function registerTransactions(registry: Registry): void {
     if (ctx.method === 'seed_write_id') { await ctx.tx.seedId(seq, long(req.seedWriteId)); return; }
     return { maxWriteId: await ctx.tx.currentId(seq) };
   });
-  register(registry, ['get_latest_txnid_in_conflict'], false, async (ctx, args) =>
-    (await ctx.tx.get<Txn>(txnKey(long(args[0]))))?.conflictTxn ?? 0n);
+  register(registry, ['get_latest_txnid_in_conflict'], false, async (ctx, args) => {
+    const id = long(args[0]), open = await ctx.tx.get<Txn>(txnKey(id));
+    if (open) return (await conflictingWrite(ctx, open, await plannedWrites(ctx, id)))?.txnId ?? 0n;
+    return (await ctx.tx.get<Txn>(abortedKey(id)))?.conflictTxn ?? 0n;
+  });
   register(registry, ['add_dynamic_partitions'], true, async (ctx, args) => {
     const req = object(args[0]);
     const id = long(req.txnid);
@@ -650,19 +848,23 @@ export function registerTransactions(registry: Registry): void {
   register(registry, ['repl_tbl_writeid_state'], true, async (ctx, args) => {
     const req = object(args[0]), [catalog, db, table] = tableAddress(ctx, req.dbName, req.tableName);
     const seq = writeIdSequence(catalog, db, table), marker = key('writeState', catalog, db, table);
-    if (await ctx.tx.get(marker) || await ctx.tx.currentId(seq) > 0n) return;
+    if (await ctx.tx.get(marker) || (await ctx.listKeys({ kind: 'writeMapping', catalog, database: db, table })).length ||
+        await ctx.tx.get(key('writePruned', catalog, db, table))) return;
     const state = writeSnapshot(text(req.validWriteIdlist)), aborted = [...state.aborted].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
     if (aborted.length) {
       const first = await ctx.tx.nextId('txn', aborted.length);
       const now = BigInt(Date.now()), commit = await ctx.tx.currentId('commit');
       for (let i = 0; i < aborted.length; i++) {
         const id = first + BigInt(i);
-        await ctx.tx.put(txnKey(id), { id, state: 2, user: text(req.user), hostname: text(req.hostName),
-          agentInfo: 'Replication', startedTime: now, lastHeartbeatTime: now, heartbeatCount: 0, snapshotCommit: commit, txnType: 1 });
+        await ctx.tx.put(abortedKey(id), { id, state: 2, user: text(req.user), hostname: text(req.hostName),
+          agentInfo: 'Replication', startedTime: now, lastHeartbeatTime: now, heartbeatCount: 0, snapshotCommit: commit,
+          txnType: 1, closedTime: now, empty: false });
         await ctx.tx.put(key('writeMapping', catalog, db, table, idKey(id)), { txnId: id, writeId: aborted[i] });
       }
     }
-    await ctx.tx.seedId(seq, state.high);
+    // A dropped table with this name can have used higher ids.
+    if (ctx.tx.setId && state.high < await ctx.tx.currentId(seq)) await ctx.tx.setId(seq, state.high);
+    else await ctx.tx.seedId(seq, state.high);
     await ctx.tx.put(marker, { high: state.high });
     if (aborted.length) {
       const parts = req.partNames === undefined ? [''] : array<string>(req.partNames);

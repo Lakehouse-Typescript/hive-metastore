@@ -16,6 +16,8 @@ Options
   --sqlite PATH                   SQLite metadata file
   --postgres URL                  PostgreSQL connection URL
   --warehouse LOCATION            Warehouse root
+  --managed-root LOCATION         Local directory outside the warehouse where the
+                                  service may create and delete files, repeatable
   --metadata-only                 Leave warehouse files to the caller
   --webhdfs-endpoint ORIGIN       WebHDFS NameNode HTTPS origin
   --webhdfs-user NAME             WebHDFS simple-auth user
@@ -29,12 +31,14 @@ Options
   --users-file PATH               SASL PLAIN users with scrypt hashes
   --policy-file PATH              Per-principal RPC method allowlist
   --allow-unauthenticated-remote  Allow an unauthenticated remote listener
+  --max-message-bytes NUMBER      Largest request or response (default 104857600)
   --help                          Show this help
 
 Options can also be set with HMS_HOST, HMS_PORT, HMS_SQLITE_PATH,
 HMS_POSTGRES_URL, HMS_WAREHOUSE, HMS_TLS_CERT, HMS_TLS_KEY, HMS_TLS_CA,
 HMS_USERS_FILE, HMS_POLICY_FILE, HMS_WEBHDFS_ENDPOINT, HMS_WEBHDFS_USER,
-HMS_WEBHDFS_TOKEN_FILE, and HMS_WEBHDFS_DATANODE_ORIGINS.
+HMS_WEBHDFS_TOKEN_FILE, HMS_WEBHDFS_DATANODE_ORIGINS, HMS_MANAGED_ROOTS, and
+HMS_MAX_MESSAGE_BYTES. Separate several origins or roots with commas.
 Passwords for hash-password are read from stdin.`;
 
 function derive(password: string, salt: Buffer): Promise<Buffer> {
@@ -110,7 +114,8 @@ function parsePolicy(input: string): Map<string, Set<string>> {
 async function main(): Promise<void> {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     host: { type: 'string' }, port: { type: 'string' }, sqlite: { type: 'string' }, postgres: { type: 'string' },
-    warehouse: { type: 'string' }, 'metadata-only': { type: 'boolean' }, 'tls-cert': { type: 'string' },
+    warehouse: { type: 'string' }, 'metadata-only': { type: 'boolean' },
+    'managed-root': { type: 'string', multiple: true }, 'max-message-bytes': { type: 'string' }, 'tls-cert': { type: 'string' },
     'webhdfs-endpoint': { type: 'string' }, 'webhdfs-user': { type: 'string' },
     'webhdfs-token-file': { type: 'string' }, 'webhdfs-datanode-origin': { type: 'string', multiple: true },
     'webhdfs-allow-http': { type: 'boolean' },
@@ -134,6 +139,12 @@ async function main(): Promise<void> {
   const host = values.host ?? env.HMS_HOST ?? '127.0.0.1';
   const port = Number(values.port ?? env.HMS_PORT ?? 9083);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid port');
+  const maxMessage = values['max-message-bytes'] ?? env.HMS_MAX_MESSAGE_BYTES;
+  const maxMessageBytes = maxMessage === undefined ? undefined : Number(maxMessage);
+  if (maxMessageBytes !== undefined && (!Number.isSafeInteger(maxMessageBytes) || maxMessageBytes < 1024 ||
+      maxMessageBytes > 0x7fffffff)) throw new Error('Invalid maximum message size');
+  const managedRoots = values['managed-root'] ??
+    env.HMS_MANAGED_ROOTS?.split(',').map(value => value.trim()).filter(Boolean) ?? [];
   const cert = values['tls-cert'] ?? env.HMS_TLS_CERT, key = values['tls-key'] ?? env.HMS_TLS_KEY;
   const ca = values['tls-ca'] ?? env.HMS_TLS_CA;
   const requireClientCert = values['require-client-cert'] ?? false;
@@ -167,6 +178,8 @@ async function main(): Promise<void> {
   const options: MetastoreServerOptions = {
     ...(sqlite ? { sqlitePath: sqlite } : {}), ...(postgres ? { postgres } : {}),
     warehouse,
+    ...(managedRoots.length ? { managedRoots } : {}),
+    ...(maxMessageBytes === undefined ? {} : { limits: { maxMessageBytes } }),
     ...(fileIO ? { fileIO } : {}),
     manageDirectories: !values['metadata-only'],
     allowUnauthenticatedRemote: values['allow-unauthenticated-remote'] ?? false,

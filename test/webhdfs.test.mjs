@@ -78,7 +78,7 @@ test('WebHDFS manages warehouse lifecycle and ACID markers', async () => {
   try {
     await seed(server);
     const partition = await server.call('append_partition', 'analytics', 'events', ['a/b']);
-    assert.match(partition.sd.location, /day=a%252Fb$/);
+    assert.match(partition.sd.location, /day=a%2Fb$/);
     const path = '/warehouse/analytics.db/events/day=a%2Fb';
     assert.equal(cluster.paths.has(path), true);
     await server.call('rename_partition', 'analytics', 'events', ['a/b'], { ...partition, values: ['c'] });
@@ -105,7 +105,7 @@ test('WebHDFS confines paths and validates data node redirects', async () => {
     assert.throws(() => new WebHdfsWarehouseFileIO({ root, endpoint: cluster.name.origin }), /HTTPS/);
     const io = new WebHdfsWarehouseFileIO(options);
     for (const path of [root, 'hdfs://other/warehouse/table', 'hdfs://nameservice/warehouse2/table',
-      root + '/a%2Fb', root + '/%2e%2e/other']) {
+      root + '/a/../../other', root + '/a\\b', 'hdfs://user@nameservice/warehouse/table']) {
       await assert.rejects(io.delete(path), /outside|invalid/);
     }
     assert.equal(cluster.requests.length, 0);

@@ -1,6 +1,7 @@
 import type { StructValue } from '../protocol/schema-types.js';
 import { array, fail, integer, key, long, object, register, type Registry, type ServiceContext, text } from './common.js';
 import { readStats } from './statistics.js';
+import { pruneCompactedWrites } from './transactions.js';
 
 const states: Record<string, string> = {
   i: 'initiated', w: 'working', r: 'ready for cleaning', s: 'succeeded',
@@ -20,6 +21,25 @@ function properties(value: unknown): string | undefined {
 
 async function all(ctx: ServiceContext): Promise<StructValue[]> {
   return (await ctx.tx.list<StructValue>({ kind: 'compaction' })).map(row => row.value);
+}
+
+const compactionTypes = ['', 'MINOR', 'MAJOR', 'REBALANCE', 'ABORT_TXN_CLEANUP', 'SMART_OPTIMIZE'];
+
+/** Reports that the transaction of a compaction has committed, so that caches read its new files. */
+export async function commitCompactionEvent(ctx: ServiceContext, txnId: bigint): Promise<void> {
+  const ci = (await all(ctx)).find(item => item.txnId === txnId);
+  if (!ci) return;
+  await ctx.event('COMMIT_COMPACTION_EVENT', ctx.catalog(), text(ci.dbname), text(ci.tablename), {
+    txnid: txnId, compactionId: ci.id, type: compactionTypes[integer(ci.type)], dbname: ci.dbname, tableName: ci.tablename,
+    ...(ci.partitionname ? { partName: ci.partitionname } : {}),
+  });
+}
+
+/** Forgets the compactions of a dropped table, so that no worker picks them up. */
+export async function removeTableCompactions(ctx: ServiceContext, db: string, table: string): Promise<void> {
+  for (const row of await ctx.tx.list<StructValue>({ kind: 'compaction' })) {
+    if (row.value.dbname === db && row.value.tablename === table) await ctx.tx.delete(row.key);
+  }
 }
 
 export async function relocateTableCompactions(
@@ -66,6 +86,19 @@ export async function enqueueCompaction(ctx: ServiceContext, request: StructValu
   };
   await ctx.tx.put(address(id), ci);
   return { id, state: states[text(ci.state)], accepted: true };
+}
+
+// Hive keeps this many finished compactions of each table or partition.
+const history: Record<string, number> = { s: 3, f: 3, a: 2, c: 2, x: 2 };
+
+async function finish(ctx: ServiceContext, ci: StructValue): Promise<void> {
+  await ctx.tx.put(address(long(ci.id)), ci);
+  const state = text(ci.state), limit = history[state];
+  if (limit === undefined) return;
+  const older = (await all(ctx)).filter(item => item.state === state && item.dbname === ci.dbname &&
+    item.tablename === ci.tablename && text(item.partitionname) === text(ci.partitionname))
+    .sort((a, b) => long(a.id) > long(b.id) ? -1 : 1).slice(limit);
+  for (const item of older) await ctx.tx.delete(address(long(item.id)));
 }
 
 function show(ci: StructValue): StructValue {
@@ -135,7 +168,11 @@ export function registerCompactions(registry: Registry): void {
       const next: StructValue = { ...old, ...req, ...(state[ctx.method] ? { state: state[ctx.method] } : {}) };
       if (ctx.method === 'update_compactor_state') next.txnId = long(args[1]);
       if (['mark_cleaned', 'mark_failed', 'mark_refused'].includes(ctx.method)) next.endTime = BigInt(Date.now());
-      await ctx.tx.put(address(id), next);
+      await finish(ctx, next);
+      if (ctx.method === 'mark_cleaned' && next.highestWriteId !== undefined) {
+        const [catalog, db] = ctx.address(undefined, next.dbname);
+        await pruneCompactedWrites(ctx, catalog, db, ctx.table(next.tablename), text(next.partitionname), long(next.highestWriteId));
+      }
     });
   register(registry, ['set_hadoop_jobid'], true, async (ctx, args) => {
     const id = long(args[1]), address_ = address(id);
@@ -153,8 +190,7 @@ export function registerCompactions(registry: Registry): void {
       else if (ci.state !== 'i') result.set(id, { compactionId: id, status: 'Error',
         message: 'Error while aborting compaction as compaction is in state-' + text(states[text(ci.state)]) });
       else {
-        await ctx.tx.put(address(id), { ...ci, state: 'x', endTime: BigInt(Date.now()),
-          errorMessage: 'Compaction aborted by request' });
+        await finish(ctx, { ...ci, state: 'x', endTime: BigInt(Date.now()), errorMessage: 'Compaction aborted by request' });
         result.set(id, { compactionId: id, status: 'Success', message: 'Successfully aborted compaction' });
       }
     }

@@ -1,6 +1,6 @@
 import type { StructValue } from '../protocol/schema-types.js';
 import {
-  array, fail, key, matchesPattern, object, register, type Handler, type Registry, type ServiceContext, text,
+  array, fail, identifier, key, matchesPattern, normalized, object, register, type Handler, type Registry, type ServiceContext, text,
 } from './common.js';
 
 export async function initializeObjects(ctx: ServiceContext): Promise<void> {
@@ -21,12 +21,13 @@ export async function initializeObjects(ctx: ServiceContext): Promise<void> {
 async function functionAddress(ctx: ServiceContext, catalog: unknown, database: unknown, name: unknown) {
   const [cat, db] = ctx.address(catalog, database);
   await ctx.requireDatabase(cat, db);
-  return key('function', cat, db, '', ctx.database(name));
+  return key('function', cat, db, '', identifier(name));
 }
 
 export function registerObjects(registry: Registry): void {
   register(registry, ['create_function'], true, async (ctx, args) => {
     const input = object(args[0]);
+    normalized(input.functionName, 'function');
     const address = await functionAddress(ctx, input.catName, input.dbName, input.functionName);
     if (await ctx.tx.get(address)) fail('AlreadyExistsException', 'Function ' + address.key + ' already exists');
     if (!text(input.className)) fail('InvalidObjectException', 'Function class name is required');
@@ -44,6 +45,7 @@ export function registerObjects(registry: Registry): void {
       await ctx.event('DROP_FUNCTION', address.catalog, address.database, '', { functionObj: old });
     } else {
       const updated = object(args[2]);
+      normalized(updated.functionName, 'function');
       const next = await functionAddress(ctx, updated.catName ?? address.catalog, updated.dbName ?? address.database, updated.functionName);
       if (next.key !== address.key || next.database !== address.database || next.catalog !== address.catalog) {
         if (await ctx.tx.get(next)) fail('InvalidOperationException', 'Function already exists');
@@ -58,10 +60,8 @@ export function registerObjects(registry: Registry): void {
     const catalog = ctx.catalog(req?.catalogName);
     const dbName = req?.dbName ?? (ctx.method === 'get_functions' ? args[0] : undefined);
     const [cat, db] = dbName ? ctx.address(catalog, dbName) : [catalog, undefined];
-    if (db) await ctx.requireDatabase(cat, db);
     const rows = await ctx.tx.list<StructValue>({ kind: 'function', catalog: cat, ...(db ? { database: db } : {}) });
-    const pattern = text(req?.pattern ?? args[1], '*');
-    const functions = rows.map(row => row.value).filter(fn => matchesPattern(text(fn.functionName), pattern));
+    const functions = rows.map(row => row.value).filter(fn => matchesPattern(text(fn.functionName), req?.pattern ?? args[1]));
     if (ctx.method === 'get_all_functions') return { functions };
     if (req) return req.returnNames ? { function_names: functions.map(fn => fn.functionName) } : { functions };
     return functions.map(fn => fn.functionName);
@@ -98,13 +98,23 @@ const constraintKinds = [
 ] as const;
 type ConstraintKind = typeof constraintKinds[number];
 
-const constraintInfo: Record<ConstraintKind, { name: string; db: string; table: string; request: string }> = {
-  primaryKeys: { name: 'pk_name', db: 'table_db', table: 'table_name', request: 'primaryKeyCols' },
-  foreignKeys: { name: 'fk_name', db: 'fktable_db', table: 'fktable_name', request: 'foreignKeyCols' },
-  uniqueConstraints: { name: 'uk_name', db: 'table_db', table: 'table_name', request: 'uniqueConstraintCols' },
-  notNullConstraints: { name: 'nn_name', db: 'table_db', table: 'table_name', request: 'notNullConstraintCols' },
-  defaultConstraints: { name: 'dc_name', db: 'table_db', table: 'table_name', request: 'defaultConstraintCols' },
-  checkConstraints: { name: 'dc_name', db: 'table_db', table: 'table_name', request: 'checkConstraintCols' },
+const constraintInfo: Record<ConstraintKind, { name: string; db: string; table: string; request: string; event: string }> = {
+  primaryKeys: { name: 'pk_name', db: 'table_db', table: 'table_name', request: 'primaryKeyCols', event: 'ADD_PRIMARYKEY' },
+  foreignKeys: {
+    name: 'fk_name', db: 'fktable_db', table: 'fktable_name', request: 'foreignKeyCols', event: 'ADD_FOREIGNKEY',
+  },
+  uniqueConstraints: {
+    name: 'uk_name', db: 'table_db', table: 'table_name', request: 'uniqueConstraintCols', event: 'ADD_UNIQUECONSTRAINT',
+  },
+  notNullConstraints: {
+    name: 'nn_name', db: 'table_db', table: 'table_name', request: 'notNullConstraintCols', event: 'ADD_NOTNULLCONSTRAINT',
+  },
+  defaultConstraints: {
+    name: 'dc_name', db: 'table_db', table: 'table_name', request: 'defaultConstraintCols', event: 'ADD_DEFAULTCONSTRAINT',
+  },
+  checkConstraints: {
+    name: 'dc_name', db: 'table_db', table: 'table_name', request: 'checkConstraintCols', event: 'ADD_CHECKCONSTRAINT',
+  },
 };
 
 export async function relocateTableConstraints(
@@ -129,6 +139,13 @@ export async function relocateTableConstraints(
 export async function storeConstraints(
   ctx: ServiceContext, catalog: string, database: string, table: string, input: StructValue,
 ): Promise<void> {
+  const definition = await ctx.tx.get<StructValue>(key('table', catalog, database, table));
+  const requireColumn = (target: StructValue | undefined, name: unknown, label: string): void => {
+    const fields = target ? [...array<StructValue>(object(target.sd).cols), ...array<StructValue>(target.partitionKeys)] : [];
+    if (!fields.some(field => text(field.name).toLowerCase() === text(name).toLowerCase())) {
+      fail('InvalidObjectException', label + ' column not found: ' + text(name));
+    }
+  };
   for (const kind of constraintKinds) {
     const info = constraintInfo[kind];
     const items = array<StructValue>(input[kind]);
@@ -136,19 +153,33 @@ export async function storeConstraints(
     const existing = await ctx.tx.list<StructValue>({ kind: 'constraint', catalog, database, table });
     const used = new Set(existing.filter(row => row.key.key.startsWith(kind + ':'))
       .map(row => text(row.value[info.name])).filter(Boolean));
+    if (kind === 'primaryKeys' && existing.some(row => row.key.key.startsWith(kind + ':'))) {
+      fail('MetaException', 'Primary key already exists for ' + database + '.' + table);
+    }
     let generated = '';
-    const batchNames = new Set<string>();
+    const stored: StructValue[] = [];
     for (const item of items) {
+      requireColumn(definition, item[kind === 'foreignKeys' ? 'fkcolumn_name' : 'column_name'], 'Child');
+      if (kind === 'foreignKeys') {
+        const [parentCatalog, parentDb] = ctx.address(item.catName ?? catalog, item.pktable_db);
+        const parent = await ctx.tx.get<StructValue>(key('table', parentCatalog, parentDb, ctx.table(item.pktable_name)));
+        if (!parent) fail('InvalidObjectException', 'Parent table not found: ' + text(item.pktable_name));
+        requireColumn(parent, item.pkcolumn_name, 'Parent');
+      }
       const id = await ctx.tx.nextId('constraint');
       if (!generated) generated = table + '_' + kind + '_' + id;
       const name = text(item[info.name]) || generated;
       if (used.has(name)) fail('InvalidObjectException', 'Constraint ' + name + ' already exists');
-      batchNames.add(name);
       const value = { ...item, [info.name]: name, catName: catalog };
       value[info.db] = database;
       value[info.table] = table;
       await ctx.tx.put(key('constraint', catalog, database, table, kind + ':' + id), value);
+      stored.push(value);
     }
+    // Hive files a foreign key event under the table that the key refers to.
+    const [eventDb, eventTable] = kind === 'foreignKeys'
+      ? [ctx.database(stored[0]!.pktable_db), ctx.table(stored[0]!.pktable_name)] : [database, table];
+    await ctx.event(info.event, catalog, eventDb, eventTable, { constraints: stored });
   }
 }
 
@@ -182,6 +213,7 @@ function registerConstraints(registry: Registry): void {
     });
     if (!matches.length) fail('NoSuchObjectException', 'Constraint ' + name + ' does not exist');
     for (const row of matches) await ctx.tx.delete(row.key);
+    await ctx.event('DROP_CONSTRAINT', catalog, db, table, { dbName: db, tableName: table, constraintName: name });
   });
   const gets: Record<string, ConstraintKind> = {
     get_primary_keys: 'primaryKeys', get_foreign_keys: 'foreignKeys', get_unique_constraints: 'uniqueConstraints',

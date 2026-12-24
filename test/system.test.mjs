@@ -108,9 +108,7 @@ test('ACID write notifications merge files and remain idempotent', async t => {
 test('notification paging respects filters, response caps and count limits', async t => {
   const { server: c } = await fixture(t, { config: { 'metastore.max.event.response': '3' } });
   await seed(c);
-  await c.call('add_partitions', Array.from({ length: 260 }, (_, i) => ({
-    dbName: 'analytics', tableName: 'events', values: [String(i)],
-  })));
+  for (let i = 0; i < 260; i++) await c.call('append_partition', 'analytics', 'events', [String(i)]);
   await c.call('create_database', { name: 'later' });
   const first = await c.call('get_next_notification', { lastEvent: 0n, maxEvents: 20 });
   assert.equal(first.events.length, 3);

@@ -1,8 +1,8 @@
 import type { StructValue } from '../protocol/schema-types.js';
-import { fail, integer, key, long, object, register, type Registry, type ServiceContext, text } from './common.js';
+import { fail, integer, key, long, object, register, type Registry, seconds, type ServiceContext, text } from './common.js';
 import { nextQuartzTime } from './quartz.js';
 
-type Schedule = StructValue & { scheduleKey: StructValue; activeExecution?: bigint };
+type Schedule = StructValue & { scheduleKey: StructValue; activeExecution?: bigint; failures?: number };
 type Execution = StructValue & { scheduleKey: StructValue; state: number; lastUpdate: number };
 
 function scheduleKey(value: unknown) {
@@ -14,14 +14,15 @@ function scheduleKey(value: unknown) {
 }
 
 function executionKey(id: bigint) { return key('scheduledExecution', '', '', '', id.toString().padStart(20, '0')); }
+const settings = 'metastore.scheduled.queries.';
 function enabled(ctx: ServiceContext): void {
-  if (ctx.settings.config['metastore.scheduled.queries.enabled']?.toLowerCase() === 'false') {
-    fail('MetaException', 'Scheduled queries are disabled');
-  }
+  if (ctx.config(settings + 'enabled')?.toLowerCase() === 'false') fail('MetaException', 'Scheduled queries are disabled');
 }
-function setting(ctx: ServiceContext, name: string, fallback: number): number {
-  const value = ctx.settings.config['metastore.scheduled.queries.' + name];
-  return value !== undefined && /^-?\d+$/.test(value) ? Number(value) : fallback;
+function count(ctx: ServiceContext, name: string): number { return Number(ctx.config(settings + name) ?? 0) || 0; }
+function duration(ctx: ServiceContext, name: string, fallback: number, alias = name): number {
+  const value = ctx.config(settings + name) ?? ctx.config(settings + alias);
+  return value === undefined ? fallback : value.trim().startsWith('-') ? -1 :
+    seconds(value) ?? fail('MetaException', 'Invalid value for ' + settings + name + ': ' + value);
 }
 
 async function progress(ctx: ServiceContext, id: bigint, state: number, info: StructValue): Promise<void> {
@@ -39,46 +40,56 @@ async function progress(ctx: ServiceContext, id: bigint, state: number, info: St
   if (state < 2) return;
   const address_ = scheduleKey(execution.scheduleKey), schedule = await ctx.tx.get<Schedule>(address_);
   if (!schedule) return;
-  if (schedule.activeExecution === id) delete schedule.activeExecution;
-  if (state === 2 || state === 4) {
-    const disable = setting(ctx, 'autodisable.count', 0);
-    const skip = setting(ctx, 'skip.opportunities.after.failures', 0);
-    if (disable > 0 || skip > 0) {
-      const history = (await ctx.tx.list<Execution>({ kind: 'scheduledExecution' })).reverse()
-        .filter(row => scheduleKey(row.value.scheduleKey).key === address_.key);
-      let failures = 0;
-      for (const row of history) {
-        if (row.value.state !== 2 && row.value.state !== 4) break;
-        failures++;
+  // The schedule was replaced after this execution started.
+  if (schedule.activeExecution !== id) return;
+  delete schedule.activeExecution;
+  if (state === 3) delete schedule.failures;
+  else {
+    const failures = (schedule.failures ?? 0) + 1;
+    const disable = count(ctx, 'autodisable.count'), skip = count(ctx, 'skip.opportunities.after.failures');
+    schedule.failures = failures;
+    if (disable > 0 && failures >= disable) {
+      schedule.enabled = false;
+      delete schedule.failures;
+      const autoId = await ctx.tx.nextId('scheduledExecution');
+      await ctx.tx.put(executionKey(autoId), { scheduleKey: execution.scheduleKey, state: 5,
+        lastUpdate: now, endTime: now, errorMessage: 'Query disabled after consecutive failures' });
+    }
+    if (skip > 1 && typeof schedule.nextExecution === 'number') {
+      let next: number | undefined = schedule.nextExecution;
+      for (let i = 1; i < Math.min(skip, failures) && next !== undefined; i++) {
+        next = nextQuartzTime(text(schedule.schedule), next);
       }
-      if (disable > 0 && failures >= disable) {
-        schedule.enabled = false;
-        const autoId = await ctx.tx.nextId('scheduledExecution');
-        await ctx.tx.put(executionKey(autoId), { scheduleKey: execution.scheduleKey, state: 5,
-          lastUpdate: now, endTime: now, errorMessage: 'Query disabled after consecutive failures' });
-      }
-      if (skip > 1 && typeof schedule.nextExecution === 'number') {
-        let next: number | undefined = schedule.nextExecution;
-        for (let i = 1; i < Math.min(skip, failures) && next !== undefined; i++) {
-          next = nextQuartzTime(text(schedule.schedule), next);
-        }
-        if (next === undefined) delete schedule.nextExecution;
-        else schedule.nextExecution = next;
-      }
+      if (next === undefined) delete schedule.nextExecution;
+      else schedule.nextExecution = next;
     }
   }
   await ctx.tx.put(address_, schedule);
 }
 
 export async function maintainSchedules(ctx: ServiceContext): Promise<void> {
-  const timeout = setting(ctx, 'execution.timeout', 120);
+  const timeout = duration(ctx, 'execution.timeout', 120, 'progress.timeout');
   if (timeout < 0) return;
   const cutoff = ctx.now() - timeout;
-  for (const row of await ctx.tx.list<Execution>({ kind: 'scheduledExecution' })) {
-    if (row.value.state <= 1 && row.value.lastUpdate <= cutoff) {
-      await progress(ctx, BigInt(row.key.key), 4, { errorMessage: 'Scheduled query execution timed out' });
+  for (const { value: schedule } of await ctx.tx.list<Schedule>({ kind: 'schedule' })) {
+    if (schedule.activeExecution === undefined) continue;
+    const execution = await ctx.tx.get<Execution>(executionKey(schedule.activeExecution));
+    if (execution && execution.state <= 1 && execution.lastUpdate <= cutoff) {
+      await progress(ctx, schedule.activeExecution, 4, { errorMessage: 'Scheduled query execution timed out' });
     }
   }
+}
+
+/** Deletes finished executions past their maximum age. Returns whether more of them remain. */
+export async function pruneExecutions(ctx: ServiceContext, limit = 500): Promise<boolean> {
+  const cutoff = ctx.now() - duration(ctx, 'execution.max.age', 30 * 86400);
+  const rows = await ctx.listAfter<Execution>({ kind: 'scheduledExecution', catalog: '', database: '', table: '' }, '', limit);
+  let removed = 0;
+  for (const { key: address, value } of rows) {
+    if (value.lastUpdate > cutoff) break;
+    if (value.state > 1) { await ctx.tx.delete(address); removed++; }
+  }
+  return removed === limit;
 }
 
 export function registerSchedules(registry: Registry): void {
@@ -91,9 +102,7 @@ export function registerSchedules(registry: Registry): void {
     if (type !== 1 && !old) fail('NoSuchObjectException', 'Scheduled query does not exist');
     if (type === 3) {
       await ctx.tx.delete(address);
-      for (const row of await ctx.tx.list<Execution>({ kind: 'scheduledExecution' })) {
-        if (scheduleKey(row.value.scheduleKey).key === address.key) await ctx.tx.delete(row.key);
-      }
+      if (old?.activeExecution !== undefined) await ctx.tx.delete(executionKey(old.activeExecution));
       return;
     }
     const expression = text(input.schedule);
@@ -103,13 +112,14 @@ export function registerSchedules(registry: Registry): void {
       schedule: expression, user: text(input.user), query: text(input.query),
       ...(next !== undefined ? { nextExecution: next } : {}),
       ...(old?.activeExecution !== undefined ? { activeExecution: old.activeExecution } : {}),
+      ...(old?.failures !== undefined ? { failures: old.failures } : {}),
     };
     await ctx.tx.put(address, schedule);
   });
   register(registry, ['get_scheduled_query'], false, async (ctx, args) => {
     const schedule = await ctx.tx.get<Schedule>(scheduleKey(args[0]));
     if (!schedule) fail('NoSuchObjectException', 'Scheduled query does not exist');
-    const { activeExecution: _active, ...value } = schedule;
+    const { activeExecution: _active, failures: _failures, ...value } = schedule;
     return value;
   });
   register(registry, ['scheduled_query_poll'], true, async (ctx, args) => {

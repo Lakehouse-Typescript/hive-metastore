@@ -41,6 +41,11 @@ function point(index: number, original: unknown, kind: string, field: string): P
   return value === undefined || typeof value === 'number' && !Number.isFinite(value) ? undefined : { index, value, original };
 }
 
+const maximumLong = (1n << 63n) - 1n;
+function clamp(value: bigint): bigint {
+  return value > maximumLong ? maximumLong : value < -maximumLong - 1n ? -maximumLong - 1n : value;
+}
+
 function extrapolate(points: Point[], minimum: boolean, lastIndex: number, java = false): unknown {
   if (!points.length) return undefined;
   const ordered = [...points].sort((a, b) => a.value < b.value ? -1 : a.value > b.value ? 1 : 0);
@@ -52,11 +57,11 @@ function extrapolate(points: Point[], minimum: boolean, lastIndex: number, java 
     const delta = high.value - low.value;
     const numerator = minimum ? forward ? high.index : lastIndex - high.index
       : forward ? lastIndex - low.index : low.index;
-    const result = java
+    const result = clamp(java
       ? ((minimum ? high.value : low.value) * BigInt(distance * 2) +
           (minimum ? -delta : delta) * BigInt(numerator * 2)) / BigInt(distance * 2)
       : minimum ? high.value - delta * BigInt(numerator) / BigInt(distance)
-        : low.value + delta * BigInt(numerator) / BigInt(distance);
+        : low.value + delta * BigInt(numerator) / BigInt(distance));
     if (typeof low.original === 'object') {
       const wrapped = object(low.original);
       if ('daysSinceEpoch' in wrapped) return { daysSinceEpoch: result };
@@ -97,7 +102,7 @@ function aggregateWithSketches(
         const upper = values.reduce((n, v) => n + long(v.data.numDVs), 0n);
         let estimate = lower;
         if (useDensity) {
-          const density = densityEstimate(kind, data, values.map(v => v.data));
+          const density = densityEstimate(kind, data, values.map(v => v.data), true);
           if (density !== undefined) estimate = density < lower ? lower : density > upper ? upper : density;
           else {
             const low = point(0, data.lowValue, kind, 'lowValue')?.value;
@@ -142,16 +147,20 @@ function aggregateWithSketches(
       for (const field of ['lowValue', 'highValue', 'maxColLen', 'avgColLen', 'numDVs']) {
         if (data[field] === undefined) continue;
         const fieldKind = field === 'numDVs' || field === 'maxColLen' ? 'longStats' : kind;
-        const points = groups.flatMap(group => {
-          const p = point(group.index, group.data[field], fieldKind, field);
-          return p ? [p] : [];
+        const values = new Map(groups.map(group => [group, point(group.index, group.data[field], fieldKind, field)]));
+        const points = [...values.values()].filter(value => value !== undefined);
+        if (points.length !== groups.length) continue;
+        // Hive sorts one list again for every field, so equal values keep the order that the field before gave them.
+        groups.sort((a, b) => {
+          const x = values.get(a)!.value, y = values.get(b)!.value;
+          return x < y ? -1 : x > y ? 1 : 0;
         });
-        if (points.length === groups.length) data[field] = extrapolate(points, field === 'lowValue', partitionCount, true);
+        data[field] = extrapolate(groups.map(group => values.get(group)!), field === 'lowValue', partitionCount, true);
       }
       data.numNulls = values.reduce((n, value) => n + long(value.data.numNulls), 0n) *
         BigInt(partitionCount) / BigInt(values.length);
       if (useDensity && numeric) {
-        const density = densityEstimate(kind, data, groups.map(group => group.data));
+        const density = densityEstimate(kind, data, groups.map(group => group.data), true);
         if (density !== undefined) {
           const lower = groups.reduce((n, g) => n > long(g.data.numDVs) ? n : long(g.data.numDVs), 0n);
           const upper = groups.reduce((n, g) => n + long(g.data.numDVs), 0n);
@@ -177,7 +186,7 @@ function difference(high: Point, low: Point): number {
     ? Number(high.value - low.value) : Number(high.value) - Number(low.value);
 }
 
-function densityEstimate(kind: string, data: StructValue, values: StructValue[]): bigint | undefined {
+function densityEstimate(kind: string, data: StructValue, values: StructValue[], sketches = false): bigint | undefined {
   const low = point(0, data.lowValue, kind, 'lowValue');
   const high = point(0, data.highValue, kind, 'highValue');
   if (!low || !high) return undefined;
@@ -190,7 +199,8 @@ function densityEstimate(kind: string, data: StructValue, values: StructValue[])
   }
   const average = densities.reduce((sum, value) => sum + value, 0) / densities.length;
   if (!Number.isFinite(average) || average === 0) return undefined;
-  const span = kind === 'doubleStats'
+  // Only the calculation without sketches reads the bounds of a double column as whole numbers.
+  const span = kind === 'doubleStats' && !sketches
     ? Math.trunc(Number(high.value)) - Math.trunc(Number(low.value))
     : kind === 'decimalStats' ? Math.fround(difference(high, low)) : difference(high, low);
   const estimate = Math.trunc(span / average);

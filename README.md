@@ -91,6 +91,25 @@ Use `postgres` with a connection URL or a `pg` pool configuration for PostgreSQL
 
 See the [compatibility guide](docs/compatibility.md) for integration details and verified client coverage.
 
+## Look up a table
+
+Use the client entry for Thrift calls, generated request and response types,
+protocol limits and remote errors. This reads an existing table on the local metastore.
+
+```ts
+import { MetastoreClient, RemoteMetastoreError } from 'hive-metastore/client';
+
+const client = new MetastoreClient({ host: '127.0.0.1', port: 9083 });
+try {
+  console.log(await client.call('get_table', 'analytics', 'events'));
+} catch (error) {
+  if (error instanceof RemoteMetastoreError) console.error(error.message);
+  throw error;
+} finally {
+  await client.close();
+}
+```
+
 ## Development
 
 ~~~sh

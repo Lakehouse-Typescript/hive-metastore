@@ -1,13 +1,7 @@
-export * from './generated/types.js';
-export * from './client.js';
+export * from './client-api.js';
+
 export * from './server.js';
-export {
-  RemoteApplicationError, RemoteMetastoreError,
-} from './protocol/rpc.js';
-export {
-  defaultProtocolLimits, ProtocolError, ProtocolLimitError, type ProtocolLimits, type ThriftProtocol,
-} from './protocol/thrift.js';
-export type { ThriftTransport } from './protocol/transport.js';
+
 export { MetastoreError } from './service/common.js';
 export type { DelegationTokenProvider } from './service/administration.js';
 export {

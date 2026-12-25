@@ -29,6 +29,10 @@
       "types": "./dist/error-catalog.d.ts",
       "default": "./dist/error-catalog.js"
     },
+    "./client": {
+      "types": "./dist/client-api.d.ts",
+      "default": "./dist/client-api.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"

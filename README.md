@@ -4,7 +4,7 @@ Node.js 22.15+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
 
 A TypeScript Hive metastore server and typed Thrift client. The service uses the Apache Hive 4.1.0 interface and supports the Hive 3.1.3 wire interface.
 
-[Quick start](#quick-start) · [Guides](docs/) · [Development](#development) · [License](LICENSE)
+[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/hive-metastore/blob/main/FEATURES.md) · [Guides](docs/) · [Development](#development) · [License](LICENSE)
 
 
 ## Quick start

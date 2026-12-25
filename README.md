@@ -1,5 +1,7 @@
 # Hive Metastore
 
+Node.js 22.15+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+
 A TypeScript Hive metastore server and typed Thrift client. The service uses the Apache Hive 4.1.0 interface and supports the Hive 3.1.3 wire interface.
 
 [Quick start](#quick-start) · [Guides](docs/) · [Development](#development) · [License](LICENSE)
@@ -121,3 +123,6 @@ npm run typecheck
 ~~~
 
 This project is distributed under the [Apache License 2.0](LICENSE). The bundled Hive and Thrift IDL files retain their upstream notices.
+
+[lh-pkg]: https://www.npmjs.com/package/hive-metastore
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs

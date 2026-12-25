@@ -7,3 +7,4 @@ export {
   ProtocolError,
   RemoteApplicationError,
 } from './error-definitions.js';
+export { ProtocolLimitError } from './protocol/thrift.js';

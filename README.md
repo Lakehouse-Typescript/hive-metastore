@@ -126,3 +126,12 @@ This project is distributed under the [Apache License 2.0](LICENSE). The bundled
 
 [lh-pkg]: https://www.npmjs.com/package/hive-metastore
 [lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
+
+### Inspect Thrift limits
+
+The client and server start with `defaultProtocolLimits` (100 MiB per message,
+1,000,000 entries per collection and depth 64). Pass `limits: { maxCollectionSize: 500 }`
+to override just the collection size. Catch `ProtocolLimitError` to see the first
+budget crossed. A list of 501 items reports `limit === 'maxCollectionSize'`,
+`maximum === 500` and `observed === 501`. A framed message that crosses the
+byte budget first reports `maxMessageBytes` as soon as its header arrives.

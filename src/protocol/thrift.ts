@@ -14,11 +14,23 @@ export interface ProtocolLimits {
   maxDepth: number;
 }
 
-export const defaultProtocolLimits: ProtocolLimits = {
+/** Identifies the first budget exceeded during transport, reading or writing. */
+export class ProtocolLimitError extends ProtocolError {
+  constructor(
+    readonly limit: keyof ProtocolLimits,
+    readonly maximum: number,
+    readonly observed: number,
+  ) {
+    super(`Thrift ${limit} exceeds the configured limit of ${maximum} (received ${observed})`);
+    this.name = 'ProtocolLimitError';
+  }
+}
+
+export const defaultProtocolLimits: Readonly<ProtocolLimits> = Object.freeze({
   maxMessageBytes: 100 * 1024 * 1024,
   maxCollectionSize: 1_000_000,
   maxDepth: 64,
-};
+});
 
 export { NeedMoreData } from '../error-definitions.js';
 export { ProtocolError } from '../error-definitions.js';
@@ -108,7 +120,8 @@ class Reader {
   /** Moves past the next bytes and returns their start. */
   private advance(size: number): number {
     const start = this.offset, end = start + size;
-    if (!Number.isSafeInteger(size) || size < 0 || end > this.limits.maxMessageBytes) {
+    if (end > this.limits.maxMessageBytes) throw new ProtocolLimitError('maxMessageBytes', this.limits.maxMessageBytes, end);
+    if (!Number.isSafeInteger(size) || size < 0) {
       throw new ProtocolError('Invalid or oversized Thrift value');
     }
     if (end > this.data.length) throw new NeedMoreData();
@@ -168,7 +181,8 @@ class Reader {
 
   length(): number {
     const size = this.compact ? this.varint32() : this.int();
-    if (size < 0 || size > this.limits.maxMessageBytes) {
+    if (size > this.limits.maxMessageBytes) throw new ProtocolLimitError('maxMessageBytes', this.limits.maxMessageBytes, size);
+    if (size < 0) {
       throw new ProtocolError('Invalid Thrift byte length');
     }
     return size;
@@ -180,14 +194,15 @@ class Reader {
   }
 
   collectionSize(size: number): number {
-    if (size < 0 || size > this.limits.maxCollectionSize) {
-      throw new ProtocolError('Thrift collection exceeds the configured limit');
+    if (size < 0) throw new ProtocolError('Invalid Thrift collection size');
+    if (size > this.limits.maxCollectionSize) {
+      throw new ProtocolLimitError('maxCollectionSize', this.limits.maxCollectionSize, size);
     }
     return size;
   }
 
   fields(definitions: FieldDefinition[] | undefined, depth = 0): StructValue {
-    if (depth > this.limits.maxDepth) throw new ProtocolError('Thrift nesting is too deep');
+    if (depth > this.limits.maxDepth) throw new ProtocolLimitError('maxDepth', this.limits.maxDepth, depth);
     const result: StructValue = {}, known = definitions && layout(definitions);
     let previous = 0;
     for (;;) {
@@ -229,7 +244,7 @@ class Reader {
   }
 
   value(wire: number, type: TypeDefinition | undefined, depth: number, inlineBool?: boolean): unknown {
-    if (depth > this.limits.maxDepth) throw new ProtocolError('Thrift nesting is too deep');
+    if (depth > this.limits.maxDepth) throw new ProtocolLimitError('maxDepth', this.limits.maxDepth, depth);
     switch (wire) {
       case 2: {
         if (inlineBool !== undefined) return inlineBool;
@@ -313,7 +328,8 @@ class Writer {
 
   private reserve(size: number): number {
     const end = this.offset + size;
-    if (!Number.isSafeInteger(end) || size < 0 || end > this.limits.maxMessageBytes) {
+    if (end > this.limits.maxMessageBytes) throw new ProtocolLimitError('maxMessageBytes', this.limits.maxMessageBytes, end);
+    if (!Number.isSafeInteger(end) || size < 0) {
       throw new ProtocolError('Thrift message exceeds the configured limit');
     }
     if (end > this.buffer.length) {
@@ -389,7 +405,7 @@ class Writer {
   }
 
   fields(definitions: FieldDefinition[], value: StructValue, depth = 0): void {
-    if (depth > this.limits.maxDepth) throw new ProtocolError('Thrift nesting is too deep');
+    if (depth > this.limits.maxDepth) throw new ProtocolLimitError('maxDepth', this.limits.maxDepth, depth);
     let previous = 0;
     for (const field of layout(definitions).sorted) {
       const item = value[field.name];
@@ -419,7 +435,7 @@ class Writer {
   }
 
   value(type: TypeDefinition, value: unknown, depth: number): void {
-    if (depth > this.limits.maxDepth) throw new ProtocolError('Thrift nesting is too deep');
+    if (depth > this.limits.maxDepth) throw new ProtocolLimitError('maxDepth', this.limits.maxDepth, depth);
     switch (type.kind) {
       case 'bool':
         if (typeof value !== 'boolean') throw new ProtocolError('Expected a boolean');
@@ -501,7 +517,7 @@ class Writer {
   }
 
   private checkSize(size: number): void {
-    if (size > this.limits.maxCollectionSize) throw new ProtocolError('Thrift collection exceeds the configured limit');
+    if (size > this.limits.maxCollectionSize) throw new ProtocolLimitError('maxCollectionSize', this.limits.maxCollectionSize, size);
   }
 
   finish(): Buffer { return this.buffer.subarray(0, this.offset); }

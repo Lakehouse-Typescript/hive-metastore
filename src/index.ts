@@ -5,7 +5,7 @@ export {
   RemoteApplicationError, RemoteMetastoreError,
 } from './protocol/rpc.js';
 export {
-  defaultProtocolLimits, ProtocolError, type ProtocolLimits, type ThriftProtocol,
+  defaultProtocolLimits, ProtocolError, ProtocolLimitError, type ProtocolLimits, type ThriftProtocol,
 } from './protocol/thrift.js';
 export type { ThriftTransport } from './protocol/transport.js';
 export { MetastoreError } from './service/common.js';

@@ -114,3 +114,21 @@ test('messages over the previous 16 MiB limit work by default', async t => {
   assert.equal((await c.call('get_database', 'large')).parameters.text.length, text.length);
   await assert.rejects(c.call('get_database', 'missing'), hasType('NoSuchObjectException'));
 });
+
+test('the first exceeded protocol budget is available to clients', async () => {
+  const { ProtocolLimitError } = await import('../dist/index.js');
+  const values = [{ id: 1, name: 'ids', type: { kind: 'list', element: { kind: 'i32' } } }];
+  const request = { name: 'test', type: 1, sequence: 1, value: { ids: [1, 2] } };
+  for (const protocol of ['compact', 'binary']) {
+    const bytes = encodeMessage(request, values, protocol);
+    const limits = { ...defaultProtocolLimits, maxCollectionSize: 1 };
+    for (const operation of [
+      () => encodeMessage(request, values, protocol, limits),
+      () => decodeMessage(bytes, () => values, protocol, limits),
+    ]) {
+      assert.throws(operation, (error) => error instanceof ProtocolLimitError &&
+        error instanceof ProtocolError && error.limit === 'maxCollectionSize' &&
+        error.maximum === 1 && error.observed === 2);
+    }
+  }
+});

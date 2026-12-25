@@ -1,5 +1,5 @@
 import type { Socket } from 'node:net';
-import { NeedMoreData, ProtocolError, type ThriftProtocol } from './thrift.js';
+import { NeedMoreData, ProtocolError, ProtocolLimitError, type ThriftProtocol } from './thrift.js';
 
 export type ThriftTransport = 'buffered' | 'framed';
 
@@ -27,7 +27,8 @@ export function readSaslPacket(data: Buffer): { status: number; value: Buffer; b
 export function readFrame(data: Buffer, maximum: number): { value: Buffer; bytes: number } {
   if (data.length < 4) throw new NeedMoreData();
   const size = data.readUInt32BE(0);
-  if (size > maximum || size === 0) throw new ProtocolError('Invalid Thrift frame size');
+  if (size > maximum) throw new ProtocolLimitError('maxMessageBytes', maximum, size);
+  if (size === 0) throw new ProtocolError('Invalid Thrift frame size');
   if (data.length < size + 4) throw new NeedMoreData();
   return { value: data.subarray(4, size + 4), bytes: size + 4 };
 }

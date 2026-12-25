@@ -1,6 +1,6 @@
 import type { FieldDefinition } from './schema-types.js';
 import {
-  decodeMessage, type MessageType, NeedMoreData, ProtocolError, type ProtocolLimits, type ThriftMessage, type ThriftProtocol,
+  decodeMessage, type MessageType, NeedMoreData, ProtocolError, ProtocolLimitError, type ProtocolLimits, type ThriftMessage, type ThriftProtocol,
 } from './thrift.js';
 import { detectProtocol, detectTransport, readFrame, type ThriftTransport } from './transport.js';
 
@@ -59,7 +59,8 @@ class MessageScanner {
 
   private cursor = 0;
   private skip(size: number): boolean {
-    if (size < 0 || this.cursor + size > this.limits.maxMessageBytes) throw new ProtocolError('Invalid or oversized Thrift value');
+    if (this.cursor + size > this.limits.maxMessageBytes) throw new ProtocolLimitError('maxMessageBytes', this.limits.maxMessageBytes, this.cursor + size);
+    if (size < 0) throw new ProtocolError('Invalid or oversized Thrift value');
     if (this.cursor + size > this.data.length) return false;
     this.cursor += size;
     return true;
@@ -96,9 +97,9 @@ class MessageScanner {
   }
 
   private open(container: Container): boolean {
-    if (this.stack.length >= this.limits.maxDepth * 2) throw new ProtocolError('Thrift nesting is too deep');
+    if (this.stack.length >= this.limits.maxDepth * 2) throw new ProtocolLimitError('maxDepth', this.limits.maxDepth, Math.floor(this.stack.length / 2) + 1);
     if (container.types && container.remaining > this.limits.maxCollectionSize * container.types.length) {
-      throw new ProtocolError('Thrift collection exceeds the configured limit');
+      throw new ProtocolLimitError('maxCollectionSize', this.limits.maxCollectionSize, container.remaining / container.types.length);
     }
     this.stack.push(container);
     return true;

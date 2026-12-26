@@ -1,6 +1,6 @@
 {
   "name": "hive-metastore",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Manage Apache Hive table metadata with a TypeScript metastore server and typed Thrift client.",
   "license": "Apache-2.0",
   "keywords": [

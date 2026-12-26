@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createRequire } from 'node:module';
 import { randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
@@ -6,7 +7,7 @@ import { createMetastoreServer, type MetastoreServerOptions } from './server.js'
 import { methodDefinition } from './protocol/rpc.js';
 import { WebHdfsWarehouseFileIO } from './service/webhdfs.js';
 
-const usage = `Usage
+const usage = `Usage:
   hive-metastore serve [options]
   hive-metastore hash-password
 
@@ -32,7 +33,8 @@ Options
   --policy-file PATH              Per-principal RPC method allowlist
   --allow-unauthenticated-remote  Allow an unauthenticated remote listener
   --max-message-bytes NUMBER      Largest request or response (default 104857600)
-  --help                          Show this help
+  -h, --help                      Show this help
+  --version                       Print the package version
 
 Options can also be set with HMS_HOST, HMS_PORT, HMS_SQLITE_PATH,
 HMS_POSTGRES_URL, HMS_WAREHOUSE, HMS_TLS_CERT, HMS_TLS_KEY, HMS_TLS_CA,
@@ -112,6 +114,11 @@ function parsePolicy(input: string): Map<string, Set<string>> {
 }
 
 async function main(): Promise<void> {
+  if (process.argv.length === 3 && process.argv[2] === '--version') {
+    const { version } = createRequire(import.meta.url)('../package.json') as { version: string };
+    console.log(version);
+    return;
+  }
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     host: { type: 'string' }, port: { type: 'string' }, sqlite: { type: 'string' }, postgres: { type: 'string' },
     warehouse: { type: 'string' }, 'metadata-only': { type: 'boolean' },
@@ -121,7 +128,7 @@ async function main(): Promise<void> {
     'webhdfs-allow-http': { type: 'boolean' },
     'tls-key': { type: 'string' }, 'tls-ca': { type: 'string' }, 'require-client-cert': { type: 'boolean' },
     'users-file': { type: 'string' }, 'policy-file': { type: 'string' },
-    'allow-unauthenticated-remote': { type: 'boolean' }, help: { type: 'boolean' },
+    'allow-unauthenticated-remote': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
   } });
   if (values.help) { process.stdout.write(usage + '\n'); return; }
   const command = positionals[0] ?? 'serve';
@@ -214,6 +221,11 @@ async function main(): Promise<void> {
 }
 
 void main().catch(error => {
-  process.stderr.write((error instanceof Error ? error.message : String(error)) + '\n');
+  if (error instanceof Error && 'code' in error && error.code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION') {
+    const message = error.message.split('. To specify a positional argument')[0];
+    console.error(`hive-metastore: ${message}\nRun hive-metastore --help for usage.`);
+  } else {
+    process.stderr.write((error instanceof Error ? error.message : String(error)) + '\n');
+  }
   process.exitCode = 1;
 });

@@ -1,5 +1,7 @@
 # Hive Metastore features
 
+[Quick start](README.md#quick-start) · [hive-metastore](README.md)
+
 ## Browse metadata
 
 - Look up catalogs, databases, tables and partitions through a typed Thrift client.

@@ -37,7 +37,7 @@ These rules were compared with a running Hive 4.1.0 metastore.
 
 `LIKE` in a partition filter accepts SQL wildcards and the `.*` form that Spark sends.
 
-## Differences from Hive
+## Hive client behavior
 
 - Partition filters also accept `NOT`, `IS NULL`, `NOT IN`, and quoted numbers for numeric columns.
 - Changing a column to an incompatible type is allowed. Set `metastore.disallow.incompatible.col.type.changes` to `true` in the server configuration or with `setMetaConf` to refuse it as Hive does by default.
@@ -68,7 +68,7 @@ Hive deployments can extend the service for their storage and identity environme
 
 Partition and table filters support Hive metastore comparisons and Boolean forms. Serialized partition expressions support strings, Booleans, numeric primitives, dates, timestamps, decimals, and char and varchar values in the Hive 3.1 and 4.1 Kryo formats. LIKE supports Unicode values and patterns within the basic multilingual plane. Line breaks, supplementary characters in patterns, and oversized matches are reported as unknown across Hive versions. Expressions with unknown results retain candidate partitions, and expression-based drops require a definitive result. Expression complexity and regular-expression work are bounded.
 
-Property predicates support read-only JEXL expressions with comparisons, Boolean operators, conditions, collection membership, regular expressions, and arithmetic. Property values are text, and numbers in them are converted by the rules of JEXL. For example, `10 / 4` is 2 and `flag == true` holds for the text `true`. A row whose values do not suit an operator is left out, while Hive fails the request. Method calls are not available.
+Property predicates support read-only JEXL expressions with comparisons, Boolean operators, conditions, collection membership, regular expressions, and arithmetic. Property values are text, and numbers in them are converted by the rules of JEXL. For example, `10 / 4` is 2 and `flag == true` holds for the text `true`. The filter skips rows with incompatible operands. Use JEXL operators in place of method calls.
 
 Table renames preserve associated statistics, grants, constraints, locks, and write IDs. Schema changes retain statistics for columns whose names and types still match.
 

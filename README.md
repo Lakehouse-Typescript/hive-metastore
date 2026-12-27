@@ -159,6 +159,17 @@ THRIFT=/path/to/thrift npm run generate
 npm run typecheck
 ~~~
 
+### Match a literal percent sign
+
+Use the filter fixture to compare a SQL wildcard with an escaped percent
+sign. It shows how to select a literal character in a name that also contains
+wildcard text.
+
+~~~sh
+npm run build
+node --test test/filter.test.mjs
+~~~
+
 This project is distributed under the [Apache License 2.0](LICENSE). The bundled Hive and Thrift IDL files retain their upstream notices.
 
 [lh-pkg]: https://www.npmjs.com/package/hive-metastore

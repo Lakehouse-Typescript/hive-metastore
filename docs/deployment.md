@@ -25,7 +25,7 @@ Custom metadata stores should provide atomic transactions, consistent read snaps
 
 For replication that restores a lower write-ID watermark, implement the optional `setId` transaction method. The built-in stores support it. Replay replaces the table's stale write-ID mappings in the same transaction.
 
-Custom stores can implement three optional methods that avoid reading more than a request needs.
+Custom stores can implement three optional methods to read just the data each request needs.
 
 | Method | Result |
 | --- | --- |
@@ -130,7 +130,7 @@ The server accepts a `store` implementing `MetadataStore` as an alternative to `
 
 The local adapter manages directories under the configured warehouse root. Managed table and partition changes create, move, truncate, or delete their data directories according to the request. The files of an external table stay in place unless `external.table.purge` is `TRUE`.
 
-The service never touches files elsewhere on the machine. A table can have a location outside the warehouse, but the client then creates the directory and deletes its files. To let the service manage more directories, name them with `--managed-root` or the `managedRoots` option.
+The service manages files only under the warehouse and any additional roots selected with `--managed-root` or `managedRoots`. For a table outside these roots, the client creates the directory and manages file deletion.
 
 ~~~sh
 npm start -- serve --warehouse /srv/hive/warehouse --managed-root /srv/hive/external
@@ -142,7 +142,9 @@ npm start -- serve --warehouse /srv/hive/warehouse --managed-root /srv/hive/exte
 | Move | After the metadata commits | The request reports the failure and the service retries the move |
 | Delete | After the metadata commits | The request succeeds, the logger receives an error, and the files stay in place |
 
-A rename fails before any change when its destination directory exists. Moves and deletes are stored with the metadata, so an operation that a crash interrupts finishes at the next start. Operations on overlapping paths run in order. A failed delete is not repeated, because a client may have written new files to the same path since. Configure the logger to learn which files stayed.
+Use a fresh destination for a rename. The service checks for an existing directory before making any changes. It records moves and deletes with the metadata, resumes interrupted operations at startup and processes overlapping paths in order.
+
+A delete that returns an error gets a single attempt. This protects files that a client may subsequently write to the same path. Configure the logger to identify files that remain.
 
 ## Message limits
 
@@ -184,9 +186,9 @@ The adapter also accepts a header provider or a custom fetch implementation for 
 
 Supply `fileIO` to integrate another filesystem. The adapter implements `mkdir`, `delete`, and `move`. It can also implement `truncateAcid` and `recycle` for ACID truncation and change management. Operations should be idempotent because the durable effect queue retries them after interruption.
 
-Adapters should also implement two optional checks. `manages(location)` returns whether the adapter handles a location, and the service leaves other locations to the client. `exists(location)` lets the service refuse a rename onto an existing directory, and skip the move of a directory that was never created.
+Adapters can supply two optional checks. `manages(location)` identifies the paths the adapter handles and leaves other locations to the client. `exists(location)` protects existing rename destinations and lets the service skip moves for absent source directories.
 
-Locations are Hadoop paths. A space, `%`, or `#` in a location is part of the file name and is not URL-encoded. Decode nothing before using the path.
+Use Hadoop paths exactly as supplied. Spaces, `%` and `#` are literal filename characters. Preserve them and skip URL decoding.
 
 Version 0.1.0 stored locations as URLs. The first start after an upgrade converts a location when only the directory with the decoded name exists. Back up the metadata before an upgrade.
 

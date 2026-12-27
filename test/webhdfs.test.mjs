@@ -115,3 +115,34 @@ test('WebHDFS confines paths and validates data node redirects', async () => {
     assert.ok(cluster.requests.every(r => r.query.get('user.name') === 'warehouse'));
   } finally { await cluster.close(); }
 });
+
+test('WebHDFS decodes reused byte buffers and releases readers after success and failure', async () => {
+  const root = 'hdfs://nameservice/warehouse';
+  const bytes = Buffer.from('{"FileStatus":{"pathSuffix":"東京"}}');
+  const buffer = new Uint8Array(1);
+  let offset = 0;
+  const ok = new ReadableStream({
+    pull(controller) {
+      if (offset === bytes.length) return controller.close();
+      buffer[0] = bytes[offset++];
+      controller.enqueue(buffer);
+    },
+  }, { highWaterMark: 0 });
+  let canceled = false;
+  const large = new ReadableStream({
+    start(controller) { controller.enqueue(new Uint8Array(65537)); },
+    cancel() { canceled = true; return new Promise(() => {}); },
+  });
+  const invalid = new Response('{');
+  const responses = [new Response(ok), new Response(large), invalid,
+    new Response(new ReadableStream({ cancel() { throw new Error('cleanup failed'); } }), { status: 404 })];
+  const io = new WebHdfsWarehouseFileIO({ root, endpoint: 'https://name', fetch: async () => responses.shift() });
+  assert.equal(await io.exists(root), true);
+  assert.equal(ok.locked, false);
+  await assert.rejects(io.exists(root), /exceeds the configured limit/);
+  assert.equal(canceled, true);
+  assert.equal(large.locked, false);
+  await assert.rejects(io.exists(root), /invalid JSON/);
+  assert.equal(invalid.body.locked, false);
+  assert.equal(await io.exists(root), false);
+});

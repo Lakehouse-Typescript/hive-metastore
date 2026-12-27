@@ -42,6 +42,10 @@ function encodedPath(path: string): string {
   return path.split('/').map(encodeURIComponent).join('/');
 }
 
+function discard(response: Response): void {
+  void response.body?.cancel().catch(() => undefined);
+}
+
 export class WebHdfsWarehouseFileIO implements WarehouseFileIO {
   private readonly root: ReturnType<typeof hdfsLocation>;
   private readonly endpoint: string;
@@ -109,7 +113,7 @@ export class WebHdfsWarehouseFileIO implements WarehouseFileIO {
   private async writeFile(url: URL, contents: string): Promise<void> {
     if (this.options.fetch) {
       const response = await this.request(url, 'PUT', 'CREATE', contents);
-      await response.body?.cancel();
+      discard(response);
       if (response.status !== 201) throw new Error('WebHDFS CREATE returned HTTP ' + response.status);
       return;
     }
@@ -145,12 +149,13 @@ export class WebHdfsWarehouseFileIO implements WarehouseFileIO {
 
   private async json(response: Response, operation: string): Promise<Record<string, unknown>> {
     if (!response.ok) {
-      await response.body?.cancel();
+      discard(response);
       throw new Error('WebHDFS ' + operation + ' returned HTTP ' + response.status);
     }
     const reader = response.body?.getReader();
     if (!reader) throw new Error('WebHDFS ' + operation + ' returned an empty response');
-    const chunks: Uint8Array[] = [];
+    const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+    let text = '';
     let length = 0;
     try {
       for (;;) {
@@ -158,11 +163,16 @@ export class WebHdfsWarehouseFileIO implements WarehouseFileIO {
         if (chunk.done) break;
         length += chunk.value.length;
         if (length > 65536) throw new Error('WebHDFS response exceeds the configured limit');
-        chunks.push(chunk.value);
+        text += decoder.decode(chunk.value, { stream: true });
       }
-    } finally { await reader.cancel().catch(() => undefined); }
+    } catch (error) {
+      void reader.cancel().catch(() => undefined);
+      throw error;
+    } finally {
+      reader.releaseLock();
+    }
     try {
-      const value: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const value: unknown = JSON.parse(text + decoder.decode());
       if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error();
       return value as Record<string, unknown>;
     } catch { throw new Error('WebHDFS ' + operation + ' returned invalid JSON'); }
@@ -177,7 +187,7 @@ export class WebHdfsWarehouseFileIO implements WarehouseFileIO {
 
   private async existsAt(path: string): Promise<boolean> {
     const response = await this.request(await this.url(path, 'GETFILESTATUS'), 'GET', 'GETFILESTATUS');
-    if (response.status === 404) { await response.body?.cancel(); return false; }
+    if (response.status === 404) { discard(response); return false; }
     const value = await this.json(response, 'GETFILESTATUS');
     if (!value.FileStatus) throw new Error('WebHDFS GETFILESTATUS returned an invalid result');
     return true;
@@ -213,7 +223,7 @@ export class WebHdfsWarehouseFileIO implements WarehouseFileIO {
     const path = this.path(childLocation(base, '_metadata_acid'), false);
     const response = await this.request(await this.url(path, 'CREATE', { overwrite: 'true' }), 'PUT', 'CREATE');
     const redirect = response.headers.get('location');
-    await response.body?.cancel();
+    discard(response);
     if (response.status !== 307 || !redirect) throw new Error('WebHDFS CREATE returned an invalid redirect');
     let target: URL;
     try { target = new URL(redirect, this.endpoint); } catch { throw new Error('Invalid WebHDFS redirect'); }

@@ -4,20 +4,20 @@ Manage Apache Hive table metadata with a TypeScript metastore server and typed T
 
 Node.js 22.15+ · [`hive-metastore` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
-[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/hive-metastore/blob/main/FEATURES.md) · [Guides](docs/) · [Development](#development) · [License](LICENSE)
+[Quick start](#quick-start) · [TypeScript client](#typescript-client) · [Embedded server](#embedded-server) · [Features](https://github.com/Lakehouse-Typescript/hive-metastore/blob/main/FEATURES.md) · [Guides](docs/) · [Development](#development) · [License](LICENSE)
 
 ## Quick start
 
-Use Node.js 22.15 or newer.
+Use Node.js 22.15 or newer. For a local metastore, run these commands in a project directory and keep the server running while you try the client.
 
 ~~~sh
 npm install hive-metastore
 npx hive-metastore serve --sqlite ./metastore.sqlite --warehouse ./warehouse
 ~~~
 
-The server listens on `127.0.0.1:9083`. Hive clients can use the standard Thrift endpoint `thrift://127.0.0.1:9083`.
+The server listens on `127.0.0.1:9083`. Continue with the [TypeScript client](#typescript-client) in another terminal, or point an existing Hive client at `thrift://127.0.0.1:9083`.
 
-For a shared deployment, use PostgreSQL.
+For a shared deployment, choose PostgreSQL and set the connection URL for your database. The following command uses the same default port as the SQLite example, so run one server at a time on that port.
 
 ~~~sh
 HMS_POSTGRES_URL='postgresql://user:password@localhost/metastore' \

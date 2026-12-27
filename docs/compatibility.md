@@ -46,7 +46,7 @@ These rules were compared with a running Hive 4.1.0 metastore.
 - Regular expressions refuse nested character classes and `&&` inside a class.
 - A range that wraps around in a schedule, such as `22-2` hours, runs at every value of the range. Hive runs only at its first value.
 - Managed tables keep their type. Hive 4 rewrites some of them to external tables through its translation layer.
-- A commit is checked for write conflicts when the client does not send `exclWriteEnabled`, which clients from before Hive 4 never do. Hive 4 skips the check for them, and the later commit wins.
+- Commits include a write-conflict check when clients omit `exclWriteEnabled`, including clients from before Hive 4. Hive 4 skips this check for those clients and accepts the later commit.
 - Changing several partitions writes one `ALTER_PARTITION` event for each, as Hive does when `metastore.alterPartitions.notification.v2.enabled` is `false`.
 - ACID writes appear in the general event log as `ACID_WRITE` as well as through `get_all_write_event_info`, and changes to catalogs are logged. Hive logs neither.
 

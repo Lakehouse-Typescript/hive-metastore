@@ -55,10 +55,15 @@ try {
   await client.call('append_partition', 'analytics', 'events', ['2026-12-16']);
   const table = await client.call('get_table', 'analytics', 'events');
   console.log(table.sd?.location);
+  const days = await client.call('get_partition_names', 'analytics', 'events', 10);
+  console.log(days); // ['day=2026-12-16']
 } finally {
   client.close();
 }
 ~~~
+
+The last call asks for up to ten partition names. It reuses the open Thrift
+connection and retrieves just the names needed to choose a day.
 
 The generated interfaces cover the Hive service and its data structures. Thrift `i64` values use JavaScript `bigint`, binary values use `Uint8Array`, and maps with non-string keys use `Map`.
 

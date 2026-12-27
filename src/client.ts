@@ -157,6 +157,11 @@ export class MetastoreClient {
     });
   }
 
+  /** Calls `close()` at the end of a `using` scope. */
+  [Symbol.dispose](): void {
+    this.close();
+  }
+
   close(): void {
     this.closed = true;
     this.socket?.destroy();

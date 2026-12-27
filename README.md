@@ -119,6 +119,15 @@ try {
 }
 ```
 
+## Resource cleanup
+
+Use `using` with `MetastoreClient` to call `close()` on scope exit. Use `await using`
+with `MetastoreServer`, `PostgreSQLMetadataStore` and `SQLiteMetadataStore` to call
+`close()` on scope exit.
+
+Declare your resources in startup order. The client then closes before the listener and
+its backing store.
+
 ## Development
 
 ~~~sh

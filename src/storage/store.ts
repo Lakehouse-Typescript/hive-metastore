@@ -279,6 +279,11 @@ export class SQLiteMetadataStore implements MetadataStore {
     });
   }
 
+  /** Calls `close()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
+
   async close(): Promise<void> {
     try { await this.ready; } catch { return; }
     await this.mutex.run(async () => {
@@ -349,6 +354,11 @@ export class PostgreSQLMetadataStore implements MetadataStore {
       await client.query('COMMIT');
       return result;
     });
+  }
+
+  /** Calls `close()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   async close(): Promise<void> {

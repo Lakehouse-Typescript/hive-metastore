@@ -28,6 +28,11 @@ The service creates and versions its metadata tables on startup. SQLite uses the
 
 ## TypeScript client
 
+Keep the SQLite server running. In the same project, save this example as
+`events.mjs` and run `node events.mjs` against a fresh metastore. It creates
+one partition and prints a location ending in `analytics.db/events`.
+The table location stays the same as you add partitions for more days.
+
 ~~~ts
 import { MetastoreClient } from 'hive-metastore';
 

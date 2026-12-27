@@ -128,6 +128,13 @@ with `MetastoreServer`, `PostgreSQLMetadataStore` and `SQLiteMetadataStore` to c
 Declare your resources in startup order. The client then closes before the listener and
 its backing store.
 
+## Narrow caught errors
+
+Import `isMetastoreError` from `hive-metastore` or `hive-metastore/errors`.
+`isMetastoreError(error, 'NoSuchObjectException')` narrows `error.type` to
+`'NoSuchObjectException'`. Pass several values to match any of them, or just
+`error` to match the class.
+
 ## Development
 
 ~~~sh

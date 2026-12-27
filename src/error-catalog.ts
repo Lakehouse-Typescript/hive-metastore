@@ -8,3 +8,4 @@ export {
   RemoteApplicationError,
 } from './error-definitions.js';
 export { ProtocolLimitError } from './protocol/thrift.js';
+export { isMetastoreError } from './error-definitions.js';

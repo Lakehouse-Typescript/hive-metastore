@@ -13,3 +13,4 @@ export {
   PostgreSQLMetadataStore, SQLiteMetadataStore,
   type MetadataStore, type MetadataTransaction, type ObjectKey, type ObjectScope, type StoredObject,
 } from './storage/store.js';
+export { isMetastoreError } from './error-definitions.js';

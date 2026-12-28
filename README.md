@@ -2,7 +2,7 @@
 
 Create databases, manage table schemas and list partitions from Node.js. Use SQLite for a local metastore or PostgreSQL for shared metadata. The server accepts Hive 3.1.3 and 4.1.0 wire requests.
 
-Node.js 22.15+ · [`hive-metastore` on npm](https://www.npmjs.com/package/hive-metastore) · [Features](https://github.com/Lakehouse-Typescript/hive-metastore/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
+Node.js 22.15+ · [`hive-metastore` on npm](https://www.npmjs.com/package/hive-metastore) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/hive-metastore/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/hive-metastore/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
 
 ## Quick start
 

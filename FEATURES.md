@@ -17,4 +17,4 @@
 - Run a standalone or embedded server with local or WebHDFS warehouse storage.
 - Choose binary or compact Thrift and configure TLS and per-method authorization.
 
-[Look up a table](README.md#look-up-a-table) · [Embedded server](README.md#embedded-server) · [Deployment guide](docs/deployment.md)
+[Look up a table](GUIDE.md#look-up-a-table) · [Embedded server](GUIDE.md#embedded-server) · [Deployment guide](docs/deployment.md)

@@ -2,6 +2,8 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { childLocation, splitLocation, type WarehouseFileIO } from './warehouse.js';
 
+type HeaderInput = NonNullable<RequestInit['headers']>;
+
 export interface WebHdfsOptions {
   root: string;
   endpoint: string;
@@ -10,7 +12,7 @@ export interface WebHdfsOptions {
   dataNodeOrigins?: string[];
   allowInsecureHttp?: boolean;
   timeoutMs?: number;
-  headers?: HeadersInit | ((url: URL) => HeadersInit | Promise<HeadersInit>);
+  headers?: HeaderInput | ((url: URL) => HeaderInput | Promise<HeaderInput>);
   fetch?: typeof globalThis.fetch;
 }
 

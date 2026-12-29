@@ -24,6 +24,8 @@ export interface MetadataTransaction {
   listKeys?(scope: ObjectScope): Promise<ObjectKey[]>;
   /** Reads many objects that share a scope. The result can be in any order. */
   getMany?<T>(scope: Omit<ObjectKey, 'key'>, keys: string[]): Promise<Array<StoredObject<T>>>;
+  /** Fetches table definitions in one database. Missing names are omitted and results may be unordered. */
+  getTables?<T>(catalog: string, database: string, names: string[]): Promise<Array<StoredObject<T>>>;
   listAfter?<T>(scope: Omit<ObjectKey, 'key'>, after: string, limit: number): Promise<Array<StoredObject<T>>>;
   put(key: ObjectKey, value: unknown): Promise<void>;
   delete(scope: ObjectScope): Promise<number>;
@@ -102,12 +104,22 @@ class Transaction implements MetadataTransaction {
     return result.rows.map(toKey);
   }
 
-  async getMany<T>(scope: Omit<ObjectKey, 'key'>, keys: string[]): Promise<Array<StoredObject<T>>> {
+  getMany<T>(scope: Omit<ObjectKey, 'key'>, keys: string[]): Promise<Array<StoredObject<T>>> {
+    return this.selectMany(scope, 'object_key', keys);
+  }
+
+  getTables<T>(catalog: string, database: string, names: string[]): Promise<Array<StoredObject<T>>> {
+    return this.selectMany({ kind: 'table', catalog, database, key: '' }, 'table_name', names);
+  }
+
+  private async selectMany<T>(
+    scope: ObjectScope, column: 'object_key' | 'table_name', keys: string[],
+  ): Promise<Array<StoredObject<T>>> {
     const filter = where(scope), rows: Array<StoredObject<T>> = [];
     for (let start = 0; start < keys.length; start += 500) {
       const batch = keys.slice(start, start + 500);
       const result = await this.query(
-        'SELECT * FROM hms_objects' + filter.sql + ' AND object_key IN (' + batch.map(() => '?').join(', ') + ')',
+        'SELECT * FROM hms_objects' + filter.sql + ' AND ' + column + ' IN (' + batch.map(() => '?').join(', ') + ')',
         [...filter.values, ...batch],
       );
       for (const row of result.rows) rows.push({ key: toKey(row), value: decodeStored<T>(row.payload as string) });

@@ -10,7 +10,7 @@ import { relocateTablePrivilege } from './authorization.js';
 import { relocateTableLocks } from './transactions.js';
 import { relocateTableCompactions, removeTableCompactions } from './compactions.js';
 import { compileFilter, type FilterField } from './filter.js';
-import { projectMetadata } from './projection.js';
+import { metadataProjector } from './projection.js';
 
 function columns(value: unknown): StructValue[] {
   return array<StructValue>(value);
@@ -327,10 +327,25 @@ export function registerTables(registry: Registry): void {
       ? (await ctx.listKeys({ kind: 'table', catalog, database })).map(address => address.table)
       : [...new Set(array<string>(names).map(name => ctx.table(name)))];
     const result: StructValue[] = [];
-    for (const name of wanted) {
-      if (req?.tablesPattern && !matchesPattern(name, req.tablesPattern)) continue;
-      const table = await ctx.tx.get<StructValue>(key('table', catalog, database, name));
-      if (table) result.push(projectMetadata(table, req?.projectionSpec));
+    const project = metadataProjector(req?.projectionSpec);
+    const selected = req?.tablesPattern ? wanted.filter(name => matchesPattern(name, req.tablesPattern)) : wanted;
+    if (ctx.tx.getTables) {
+      // Project each page before reading the next one. A query may only need
+      // the storage locations of tables with very wide schemas.
+      for (let start = 0; start < selected.length; start += 500) {
+        const page = selected.slice(start, start + 500);
+        const objects = await ctx.tx.getTables<StructValue>(catalog, database, page);
+        const byName = new Map(objects.map(row => [row.key.table, row.value]));
+        for (const name of page) {
+          const table = byName.get(name);
+          if (table) result.push(project(table));
+        }
+      }
+    } else {
+      for (const name of selected) {
+        const table = await ctx.tx.get<StructValue>(key('table', catalog, database, name));
+        if (table) result.push(project(table));
+      }
     }
     return req ? { tables: result } : result;
   });

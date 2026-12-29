@@ -83,6 +83,28 @@ try {
 }
 ```
 
+### Read several table locations
+
+A warehouse can load the published Iceberg metadata file and the Delta log
+root for a join in one Thrift request. Ask for the table name, storage
+location and parameters. This keeps the response small even for wide tables.
+
+```ts
+const { tables } = await client.call('get_table_objects_by_name_req', {
+  dbName: 'sales',
+  tblNames: ['orders', 'regions'],
+  projectionSpec: { fieldList: ['tableName', 'sd.location', 'parameters'] },
+});
+for (const table of tables) {
+  console.log(table.tableName, table.parameters?.metadata_location ?? table.sd?.location);
+}
+```
+
+Results follow the first occurrence of each requested name and include the
+tables that exist. The SQLite and PostgreSQL stores read up to 500 definitions
+per query. Custom stores can implement `MetadataTransaction.getTables` to
+fetch each page in bulk, or keep using `get` for individual definitions.
+
 ## Resource cleanup
 
 Use `using` with `MetastoreClient` to call `close()` on scope exit. Use `await using`

@@ -4,13 +4,20 @@ import { sqlLike } from './filter.js';
 
 type Selection = { all: boolean; fields: Map<string, Selection> };
 
-export function projectMetadata(input: StructValue, spec: unknown, options: {
+type Options = {
   include?: unknown; exclude?: unknown; skipColumns?: boolean;
-} = {}): StructValue {
+};
+
+export function projectMetadata(input: StructValue, spec: unknown, options: Options = {}): StructValue {
+  return metadataProjector(spec, options)(input);
+}
+
+export function metadataProjector(spec: unknown, options: Options = {}): (input: StructValue) => StructValue {
   const projection = spec ? object(spec) : {};
   const fields = array<string>(projection.fieldList);
-  if (!fields.length && !options.skipColumns && !text(options.include ?? projection.includeParamKeyPattern) &&
-      !text(options.exclude ?? projection.excludeParamKeyPattern)) return input;
+  const include = text(options.include ?? projection.includeParamKeyPattern);
+  const exclude = text(options.exclude ?? projection.excludeParamKeyPattern);
+  if (!fields.length && !options.skipColumns && !include && !exclude) return input => input;
   const root: Selection = { all: !fields.length, fields: new Map() };
   for (const field of fields) {
     let node = root;
@@ -32,13 +39,13 @@ export function projectMetadata(input: StructValue, spec: unknown, options: {
       return child ? [[name, select(item, child)]] : [];
     }));
   };
-  const result = structuredClone(select(input, root)) as StructValue;
-  const include = text(options.include ?? projection.includeParamKeyPattern);
-  const exclude = text(options.exclude ?? projection.excludeParamKeyPattern);
-  if (result.parameters && (include || exclude)) {
-    result.parameters = Object.fromEntries(Object.entries(object(result.parameters))
-      .filter(([name]) => (!include || sqlLike(name, include)) && (!exclude || !sqlLike(name, exclude))));
-  }
-  if (options.skipColumns && result.sd) delete object(result.sd).cols;
-  return result;
+  return input => {
+    const result = structuredClone(select(input, root)) as StructValue;
+    if (result.parameters && (include || exclude)) {
+      result.parameters = Object.fromEntries(Object.entries(object(result.parameters))
+        .filter(([name]) => (!include || sqlLike(name, include)) && (!exclude || !sqlLike(name, exclude))));
+    }
+    if (options.skipColumns && result.sd) delete object(result.sd).cols;
+    return result;
+  };
 }

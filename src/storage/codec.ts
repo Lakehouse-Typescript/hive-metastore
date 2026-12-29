@@ -15,7 +15,11 @@ function pack(value: unknown): unknown {
 }
 
 function unpack(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(unpack);
+  // JSON.parse owns this tree. Only tagged values need new containers.
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) value[i] = unpack(value[i]);
+    return value;
+  }
   if (!value || typeof value !== 'object') return value;
   const object = value as Record<string, unknown>;
   if (Object.hasOwn(object, marker)) {
@@ -29,7 +33,11 @@ function unpack(value: unknown): unknown {
       default: throw new Error('Unknown stored metadata type');
     }
   }
-  return Object.fromEntries(Object.entries(object).map(([k, v]) => [k, unpack(v)]));
+  for (const key of Object.keys(object)) {
+    const child = object[key];
+    if (child && typeof child === 'object') object[key] = unpack(child);
+  }
+  return object;
 }
 
 export function encodeStored(value: unknown): string {

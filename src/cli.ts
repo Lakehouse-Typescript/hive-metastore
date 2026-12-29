@@ -41,7 +41,10 @@ HMS_POSTGRES_URL, HMS_WAREHOUSE, HMS_TLS_CERT, HMS_TLS_KEY, HMS_TLS_CA,
 HMS_USERS_FILE, HMS_POLICY_FILE, HMS_WEBHDFS_ENDPOINT, HMS_WEBHDFS_USER,
 HMS_WEBHDFS_TOKEN_FILE, HMS_WEBHDFS_DATANODE_ORIGINS, HMS_MANAGED_ROOTS, and
 HMS_MAX_MESSAGE_BYTES. Separate several origins or roots with commas.
-Passwords for hash-password are read from stdin.`;
+Passwords for hash-password are read from stdin.
+
+Example:
+  hive-metastore serve --sqlite catalog.db --warehouse ./warehouse`;
 
 function derive(password: string, salt: Buffer): Promise<Buffer> {
   return new Promise((resolve, reject) => scrypt(password, salt, 32, (error, result) =>

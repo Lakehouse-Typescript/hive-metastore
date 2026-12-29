@@ -1,19 +1,19 @@
-# Hive Metastore — Apache Hive Thrift client and server for TypeScript
+# Hive Metastore
 
-Create databases, manage table schemas and list partitions from Node.js. Use SQLite for a local metastore or PostgreSQL for shared metadata. The server accepts Hive 3.1.3 and 4.1.0 wire requests.
+Manage Apache Hive databases, schemas and partitions in Node.js with a typed Thrift client. The server handles Hive 3.1.3 and 4.1.0 requests. Use SQLite for a local metastore or PostgreSQL to share metadata across servers.
 
 Node.js 22.15+ · [`hive-metastore` on npm](https://www.npmjs.com/package/hive-metastore) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/hive-metastore/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/hive-metastore/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
 
 ## Quick start
 
-Start a fresh local metastore with SQLite.
+In a fresh directory, start a SQLite metastore on `127.0.0.1:9083`.
 
 ~~~sh
 npm install hive-metastore
 npx hive-metastore serve --sqlite ./metastore.sqlite --warehouse ./warehouse
 ~~~
 
-In the same project, save this as `events.mjs`. Run `node events.mjs` in a second terminal while the server listens on `127.0.0.1:9083`.
+Leave the server running and save this as `events.mjs` in the same directory. The client creates the managed table `analytics.events` and adds a partition for one day.
 
 ~~~js
 import { MetastoreClient } from 'hive-metastore';
@@ -44,7 +44,7 @@ try {
 }
 ~~~
 
-The client creates a managed table and one partition. It prints a location ending in `analytics.db/events` and the partition name `day=2026-12-16`.
+In a second terminal, run `node events.mjs`. The first line gives the table location, ending in `analytics.db/events`. The next lists `day=2026-12-16`. Press Ctrl+C in the first terminal to stop the server.
 
 ## Guides
 

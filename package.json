@@ -53,7 +53,9 @@
     "NOTICE"
   ],
   "scripts": {
-    "lint": "npm run lint:errors",
+    "lint": "node scripts/lint.mjs && npm run lint:errors",
+    "lint:folders": "node scripts/lint.mjs --folders",
+    "lint:code": "oxlint . --disable-nested-config --format unix",
     "lint:errors": "node scripts/check-error-contracts.mjs",
     "build": "tsc -p tsconfig.json && node -e \"require('node:fs').chmodSync('dist/cli.js', 0o755)\"",
     "prepack": "npm run build",
@@ -73,6 +75,7 @@
   "devDependencies": {
     "@babel/parser": ">=7.29.21",
     "@types/node": ">=22.18.0",
+    "oxlint": ">=1.95.0",
     "thrift": ">=0.25.0",
     "typescript": ">=5.9.3"
   }

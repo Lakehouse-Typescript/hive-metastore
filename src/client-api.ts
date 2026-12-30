@@ -1,5 +1,6 @@
 export * from './generated/types.js';
 export * from './client.js';
+export { icebergHiveCatalog } from './iceberg.js';
 export {
   RemoteApplicationError, RemoteMetastoreError,
 } from './protocol/rpc.js';

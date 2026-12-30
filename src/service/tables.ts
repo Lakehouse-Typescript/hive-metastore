@@ -69,6 +69,14 @@ function tableLocation(database: StructValue, table: StructValue): string {
   return childLocation(base, tableDirectory(text(table.tableName)));
 }
 
+// Hive stores Iceberg markers in upper case. Older stores may still have mixed-case values.
+function tableParameters(input: unknown): StructValue {
+  const params = input ? { ...object(input) } : {};
+  const marker = text(params.table_type).toUpperCase();
+  if (marker === 'ICEBERG' || marker === 'ICEBERG_VIEW') { params.table_type = marker; }
+  return params;
+}
+
 export async function prepareTable(ctx: ServiceContext, input: StructValue, previous?: StructValue): Promise<StructValue> {
   const error = previous ? 'InvalidOperationException' : 'InvalidObjectException';
   const [catalog, database] = ctx.address(input.catName, input.dbName);
@@ -79,7 +87,7 @@ export async function prepareTable(ctx: ServiceContext, input: StructValue, prev
   const table: StructValue = {
     ...input, catName: catalog, dbName: database, tableName: name,
     tableType: text(input.tableType, external(input) ? 'EXTERNAL_TABLE' : 'MANAGED_TABLE'),
-    parameters: input.parameters ? { ...object(input.parameters) } : {},
+    parameters: tableParameters(input.parameters),
     partitionKeys: array(input.partitionKeys), retention: input.retention ?? 0,
     lastAccessTime: input.lastAccessTime ?? 0, rewriteEnabled: input.rewriteEnabled ?? false,
     writeId: long(input.writeId) > 0n ? input.writeId : previous?.writeId ?? 0n,
@@ -372,8 +380,12 @@ export function registerTables(registry: Registry): void {
       'hive_filter_field_tablename__', 'hive_filter_field_tabletype__']);
     const parameters = filter.match(/hive_filter_field_params__[a-zA-Z_0-9.]+/gi) ?? [];
     for (const name of parameters) allowed.add(name.toLowerCase());
-    const predicate = compileFilter(filter, allowed, true);
-    const tables = await tablesIn(ctx, catalog, database);
+    const used = new Set<string>();
+    const predicate = compileFilter(filter, allowed, true, used);
+    const onlyParams = [...used].every(name => name.startsWith(prefix) || name === 'hive_filter_field_tablename__');
+    const tables: StructValue[] = onlyParams && ctx.tx.listTableParameters
+      ? await ctx.tx.listTableParameters(catalog, database)
+      : await tablesIn(ctx, catalog, database);
     return limit(tables.filter(table => {
       const fields: Record<string, FilterField> = {
         hive_filter_field_owner__: { value: text(table.owner) },
@@ -381,7 +393,7 @@ export function registerTables(registry: Registry): void {
         hive_filter_field_tablename__: { value: text(table.tableName) },
         hive_filter_field_tabletype__: { value: text(table.tableType) },
       };
-      const params = table.parameters ? object(table.parameters) : {};
+      const params = tableParameters(table.parameters);
       const normalized = Object.fromEntries(Object.entries(params).map(([name, value]) => [name.toLowerCase(), value]));
       for (const param of parameters) {
         const name = param.toLowerCase();

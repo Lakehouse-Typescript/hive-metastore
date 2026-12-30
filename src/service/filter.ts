@@ -104,7 +104,9 @@ function partitionLike(value: string, pattern: string): boolean {
 const operators = ['=', '==', '!=', '<>', '<', '<=', '>', '>='];
 const reversed: Record<string, string> = { '<': '>', '<=': '>=', '>': '<', '>=': '<=' };
 
-export function compileFilter(input: string, allowed?: Set<string>, regexLike = false): Predicate {
+export function compileFilter(
+  input: string, allowed?: Set<string>, regexLike = false, used?: Set<string>,
+): Predicate {
   const tokens = tokenize(input);
   if (!tokens.length) return () => true;
   let position = 0, depth = 0;
@@ -133,6 +135,7 @@ export function compileFilter(input: string, allowed?: Set<string>, regexLike = 
     if (!name || name.kind !== 'word' && name.kind !== 'identifier') return invalid('expected a field name');
     const field = name.value.toLowerCase();
     if (allowed && !allowed.has(field)) return invalid('unknown field ' + field);
+    used?.add(field);
     return field;
   };
   const equal = (row: Row, field: string, value: Scalar): boolean =>

@@ -22,6 +22,10 @@ export interface MetadataTransaction {
   list<T>(scope: ObjectScope): Promise<Array<StoredObject<T>>>;
   /** Lists keys without reading their values. */
   listKeys?(scope: ObjectScope): Promise<ObjectKey[]>;
+  /** Reads table names and parameters without transferring column and storage descriptors. */
+  listTableParameters?(catalog: string, database: string): Promise<Array<{
+    tableName: string; parameters: Record<string, string>;
+  }>>;
   /** Reads many objects that share a scope. The result can be in any order. */
   getMany?<T>(scope: Omit<ObjectKey, 'key'>, keys: string[]): Promise<Array<StoredObject<T>>>;
   /** Fetches table definitions in one database. Missing names are omitted and results may be unordered. */
@@ -75,7 +79,9 @@ function toKey(row: Row): ObjectKey {
 }
 
 class Transaction implements MetadataTransaction {
-  constructor(private readonly query: Query, private readonly writable: boolean) {}
+  constructor(
+    private readonly query: Query, private readonly writable: boolean, private readonly dialect: 'sqlite' | 'postgres',
+  ) {}
 
   private write(): void {
     if (!this.writable) throw new Error('A read transaction cannot change metadata');
@@ -102,6 +108,23 @@ class Transaction implements MetadataTransaction {
       ' ORDER BY kind, catalog_name, database_name, table_name, object_key', filter.values,
     );
     return result.rows.map(toKey);
+  }
+
+  async listTableParameters(catalog: string, database: string) {
+    const projection = this.dialect === 'sqlite' ? "payload -> 'parameters'" : "(payload::json -> 'parameters')::text";
+    const filter = where({ kind: 'table', catalog, database });
+    const result = await this.query(
+      'SELECT table_name, ' + projection + ' AS params FROM hms_objects' + filter.sql + ' ORDER BY table_name',
+      filter.values,
+    );
+    // A tagged top-level object needs the full storage decoder.
+    if (result.rows.some(row => row.params == null)) {
+      const rows = await this.list<{ parameters?: Record<string, string> }>({ kind: 'table', catalog, database });
+      return rows.map(row => ({ tableName: row.key.table, parameters: row.value.parameters ?? {} }));
+    }
+    return result.rows.map(row => ({
+      tableName: row.table_name as string, parameters: decodeStored<Record<string, string>>(row.params as string),
+    }));
   }
 
   getMany<T>(scope: Omit<ObjectKey, 'key'>, keys: string[]): Promise<Array<StoredObject<T>>> {
@@ -281,7 +304,7 @@ export class SQLiteMetadataStore implements MetadataStore {
         return { rows: [], changes: Number(result.changes) };
       };
       try {
-        const result = await action(new Transaction(query, write));
+        const result = await action(new Transaction(query, write, 'sqlite'));
         this.database.exec('COMMIT');
         return result;
       } catch (error) {
@@ -362,7 +385,7 @@ export class PostgreSQLMetadataStore implements MetadataStore {
         const result = await client.query(statement, parameters);
         return { rows: result.rows as Row[], changes: result.rowCount ?? 0 };
       };
-      const result = await action(new Transaction(query, write));
+      const result = await action(new Transaction(query, write, 'postgres'));
       await client.query('COMMIT');
       return result;
     });

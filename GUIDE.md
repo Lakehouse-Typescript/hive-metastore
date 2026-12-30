@@ -7,6 +7,7 @@
 - [Embedded server](#embedded-server)
 - [Capabilities](#capabilities)
 - [Look up a table](#look-up-a-table)
+- [Query Iceberg tables](#query-iceberg-tables)
 - [Resource cleanup](#resource-cleanup)
 - [Narrow caught errors](#narrow-caught-errors)
 - [Development](#development)
@@ -104,6 +105,48 @@ Results follow the first occurrence of each requested name and include the
 tables that exist. The SQLite and PostgreSQL stores read up to 500 definitions
 per query. Custom stores can implement `MetadataTransaction.getTables` to
 fetch each page in bulk, or keep using `get` for individual definitions.
+
+## Query Iceberg tables
+
+Attach a read-only Hive catalog to a local Spark SQL session. A Hive database
+maps to one namespace. Each table load opens the exact
+[`metadata_location` published by the metastore](https://iceberg.apache.org/spec/#metastore-tables).
+A later query sees newly published metadata. An open table keeps its snapshot.
+
+```ts
+import { icebergHiveCatalog, MetastoreClient } from 'hive-metastore/client';
+import { IcebergTable } from 'iceberg-typescript';
+import { SqlSession } from 'spark-sql';
+
+using client = new MetastoreClient({ host: '127.0.0.1', port: 9083 });
+const catalog = icebergHiveCatalog(client, IcebergTable.fromMetadata);
+const sql = new SqlSession().attachCatalog('hms', catalog);
+console.table((await sql.query('SHOW TABLES IN hms.shop')).rows);
+console.table((await sql.query('SELECT id, title FROM hms.shop.orders ORDER BY id')).rows);
+console.table((await sql.query('SELECT snapshot_id FROM hms.shop.orders.snapshots')).rows);
+```
+
+For object storage, supply `path => IcebergTable.fromMetadata(path, io)` with
+the warehouse's FileIO. The caller owns the client. Cancelling a catalog read
+stops waiting for it and keeps the shared connection open.
+
+Discovery uses the [Iceberg Java HiveCatalog filter](https://github.com/apache/iceberg/blob/main/hive-metastore/src/main/java/org/apache/iceberg/hive/HiveCatalog.java)
+in one Thrift request. The server stores Iceberg table and view markers in
+upper case and matches older mixed-case markers. SQLite and PostgreSQL read
+just names and parameters for this filter. Custom stores may provide
+`MetadataTransaction.listTableParameters` or let the service filter full tables.
+
+Run the [working example](docs/iceberg.mjs) with `hive-metastore`,
+`iceberg-typescript` and `spark-sql` installed together. It creates a temporary
+metastore and checks two snapshots. Optionally supply absolute paths to the
+Apache Spark SQL executable and its matching Iceberg runtime JAR. Apache
+Spark then appends the second row, creates a second table and runs the same
+join as the local SQL session.
+
+```sh
+node docs/iceberg.mjs
+node docs/iceberg.mjs "$SPARK_HOME/bin/spark-sql" "$ICEBERG_SPARK_JAR"
+```
 
 ## Resource cleanup
 

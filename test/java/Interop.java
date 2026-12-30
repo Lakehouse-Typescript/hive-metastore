@@ -93,6 +93,7 @@ public class Interop {
       table.setOwner("tester");
       table.setTableType("MANAGED_TABLE");
       table.setParameters(new HashMap<>());
+      table.putToParameters("table_type", "Iceberg");
       StorageDescriptor sd = new StorageDescriptor();
       List<FieldSchema> columns = new ArrayList<>();
       columns.add(new FieldSchema("id", "bigint", null));
@@ -103,7 +104,10 @@ public class Interop {
       table.setSd(sd);
       table.setPartitionKeys(List.of(new FieldSchema("day", "string", null)));
       client.create_table(table);
+      check(client.get_table_names_by_filter(dbName, "hive_filter_field_params__table_type like \"ICEBERG\"", (short) -1)
+          .equals(List.of("events")), "Iceberg table discovery mismatch");
       Table fetched = getTable(client, dbName, "events");
+      check("ICEBERG".equals(fetched.getParameters().get("table_type")), "Iceberg table marker mismatch");
       check("events".equals(fetched.getTableName()), "table name mismatch");
       check(fetched.getSd().getCols().get(0).getType().equals("bigint"), "column type mismatch");
       check(fetched.getSd().getCols().get(160).getName().equals("col_159"), "large table response mismatch");

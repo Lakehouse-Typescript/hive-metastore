@@ -2,7 +2,7 @@
 
 Manage Apache Hive databases, schemas and partitions in Node.js with a typed Thrift client. The server handles Hive 3.1.3 and 4.1.0 requests. Use SQLite for a local metastore or PostgreSQL to share metadata across servers.
 
-Node.js 22.15+ · [`hive-metastore` on npm](https://www.npmjs.com/package/hive-metastore) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/hive-metastore/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/hive-metastore/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
+Node.js 22.15+ · [`hive-metastore` on npm](https://www.npmjs.com/package/hive-metastore) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/hive-metastore/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/hive-metastore/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
 
 ## Quick start
 
@@ -45,6 +45,12 @@ try {
 ~~~
 
 In a second terminal, run `node events.mjs`. The first line gives the table location, ending in `analytics.db/events`. The next lists `day=2026-12-16`. Press Ctrl+C in the first terminal to stop the server.
+
+## Command line
+
+Use `npx hive-metastore --help` for options and `npx hive-metastore --version` to check the installed version.
+
+The SQLite file holds catalog records and the warehouse directory holds table data. Keep both paths when you restart the metastore so the client can open the same tables.
 
 ## Guides
 

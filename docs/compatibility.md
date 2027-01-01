@@ -42,7 +42,7 @@ These rules were compared with a running Hive 4.1.0 metastore.
 - Partition filters also accept `NOT`, `IS NULL`, `NOT IN`, and quoted numbers for numeric columns.
 - Changing a column to an incompatible type is allowed. Set `metastore.disallow.incompatible.col.type.changes` to `true` in the server configuration or with `setMetaConf` to refuse it as Hive does by default.
 - Truncating an external table requires `external.table.purge`. The Hive service leaves this check to its client.
-- A partition can be added without a storage descriptor and inherits the one of its table.
+- Omit the storage descriptor when adding a partition to inherit its table’s descriptor.
 - Regular expressions refuse nested character classes and `&&` inside a class.
 - A range that wraps around in a schedule, such as `22-2` hours, runs at every value of the range. Hive runs only at its first value.
 - Managed tables keep their type. Hive 4 rewrites some of them to external tables through its translation layer.
@@ -58,7 +58,7 @@ Hive deployments can extend the service for their storage and identity environme
 
 | Integration | Behavior |
 | --- | --- |
-| Warehouse files | Local filesystem and WebHDFS operations are built in. `WarehouseFileIO` connects other filesystems and object storage. Locations that no adapter manages are kept as metadata. |
+| Warehouse files | Local filesystem and WebHDFS operations are built in. `WarehouseFileIO` connects other filesystems and object storage. Locations outside the configured adapters stay in metadata. |
 | Partition expressions | The built-in evaluator handles serialized Hive comparisons, BETWEEN, LIKE, Boolean operators, membership, and null checks. It reports unknown candidates through `hasUnknownPartitions`. Supply `evaluatePartitionExpression` to extend the supported expressions. |
 | File metadata | File metadata is persisted by file ID. Expression-based file filtering and footer caching report `isSupported: false`, allowing the client to use its own reader. |
 | Delegation tokens | `delegationTokens` connects issuance, renewal, and cancellation to an authenticated authority. |
@@ -84,7 +84,7 @@ Column-statistics aggregation combines scalar values and linearly extrapolates c
 
 Statistics responses include stored sketches and histograms when `metastore.stats.fetch.bitvector` and `metastore.stats.fetch.kll` are enabled. Both settings default to `false`.
 
-Compatible Hive HLL and FM bit vectors and Apache DataSketches KLL histograms are merged during aggregation. When sketches are unavailable or incompatible, aggregation uses scalar estimates and includes any compatible histogram.
+Compatible Hive HLL and FM bit vectors and Apache DataSketches KLL histograms are merged during aggregation. If the sketches are absent or incompatible, aggregation falls back to scalar estimates and retains any compatible histogram.
 
 Statistics requests honor valid-write-ID snapshots. Table responses expose compliance when Hive does, and statistics requests omit data that falls outside the requested snapshot. Transactional statistics updates use the supplied write ID and snapshot.
 

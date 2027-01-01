@@ -30,12 +30,12 @@ Custom stores can implement three optional methods to read just the data each re
 | Method | Result |
 | --- | --- |
 | `listAfter` | The next objects of a scope in ascending key order. Keys are strictly greater than the supplied cursor. |
-| `listKeys` | The keys of a scope without their values. Name listings use it. |
+| `listKeys` | Only the key names in a scope. Name listings use it. |
 | `getMany` | The objects with the given keys in one scope, in any order. Missing keys are left out. |
 
 ## Retention
 
-Maintenance runs every 30 seconds and removes records that no client needs.
+Maintenance runs every 30 seconds and removes records after every client has finished using them.
 
 | Records | Kept for |
 | --- | --- |
@@ -71,7 +71,7 @@ Verified client certificate common names become principals. A policy file maps p
 }
 ~~~
 
-The wildcard grants access to every method. With a policy configured, principals absent from the file have no RPC access. Without a policy, authenticated connections have access to every method.
+The wildcard grants access to every method. A configured policy grants RPC access only to listed principals. When you omit the policy, authenticated connections have access to every method.
 
 SASL PLAIN is available over TLS. Generate a password hash interactively and place the output in the users file.
 
@@ -138,7 +138,7 @@ npm start -- serve --warehouse /srv/hive/warehouse --managed-root /srv/hive/exte
 
 | Change | Order | When the file operation fails |
 | --- | --- | --- |
-| Create or truncate a directory | Before the metadata commits | The request fails and no metadata changes |
+| Create or truncate a directory | Before the metadata commits | The request reports an error and preserves the existing metadata |
 | Move | After the metadata commits | The request reports the failure and the service retries the move |
 | Delete | After the metadata commits | The request succeeds, the logger receives an error, and the files stay in place |
 

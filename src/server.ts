@@ -49,6 +49,8 @@ export interface ServerLog {
   error?: string;
 }
 
+export type PartitionExpressionEvaluator = NonNullable<ServiceSettings['evaluatePartitionExpression']>;
+
 export interface MetastoreServerOptions {
   store?: MetadataStore;
   sqlitePath?: string;
@@ -65,7 +67,7 @@ export interface MetastoreServerOptions {
   saslPlain?: SaslPlainOptions;
   allowUnauthenticatedRemote?: boolean;
   authorize?: (principal: string | undefined, method: string, args: unknown[]) => Promise<boolean> | boolean;
-  evaluatePartitionExpression?: ServiceSettings['evaluatePartitionExpression'];
+  evaluatePartitionExpression?: PartitionExpressionEvaluator | undefined;
   limits?: Partial<ProtocolLimits>;
   socketTimeoutMs?: number;
   transactionTimeoutMs?: number;

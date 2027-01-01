@@ -2,14 +2,17 @@ import type { MetastoreClient } from './client.js';
 import { MetastoreError } from './error-definitions.js';
 import { RemoteMetastoreError } from './protocol/rpc.js';
 
-interface Options {
+export interface IcebergCatalogOptions {
   readonly signal?: AbortSignal | undefined;
 }
 
-interface Identifier {
+export interface IcebergTableIdentifier {
   readonly namespace: readonly string[];
   readonly name: string;
 }
+
+/** The catalog keeps the table type returned by the caller's metadata reader. */
+export type IcebergHiveCatalog<T> = ReturnType<typeof icebergHiveCatalog<T>>;
 
 function missing(message: string, cause?: unknown): Error {
   return Object.assign(new Error(message, { cause }), { icebergCode: 'CATALOG_NOT_FOUND' });
@@ -43,14 +46,14 @@ export function icebergHiveCatalog<T>(
   open: (metadataLocation: string) => Promise<T>,
 ) {
   return {
-    async listNamespaces(parent: readonly string[] = [], { signal }: Options = {}): Promise<string[][]> {
+    async listNamespaces(parent: readonly string[] = [], { signal }: IcebergCatalogOptions = {}): Promise<string[][]> {
       signal?.throwIfAborted();
       if (parent.length) { return []; }
       const names = await request(signal, () => client.call('get_all_databases'));
       return names.map(name => [name]);
     },
 
-    async listTables(namespace: readonly string[], { signal }: Options = {}): Promise<Identifier[]> {
+    async listTables(namespace: readonly string[], { signal }: IcebergCatalogOptions = {}): Promise<IcebergTableIdentifier[]> {
       signal?.throwIfAborted();
       const db = database(namespace);
       const names = await request(signal, () => client.call(
@@ -59,7 +62,7 @@ export function icebergHiveCatalog<T>(
       return names.map(name => ({ namespace: [db], name }));
     },
 
-    async loadTable({ namespace, name }: Identifier, { signal }: Options = {}): Promise<T> {
+    async loadTable({ namespace, name }: IcebergTableIdentifier, { signal }: IcebergCatalogOptions = {}): Promise<T> {
       signal?.throwIfAborted();
       const dbName = database(namespace);
       if (!name.trim()) { throw new TypeError('Expected a Hive table name'); }

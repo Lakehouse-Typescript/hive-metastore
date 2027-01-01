@@ -34,7 +34,7 @@ Options
   --allow-unauthenticated-remote  Allow an unauthenticated remote listener
   --max-message-bytes NUMBER      Largest request or response (default 104857600)
   -h, --help                      Show this help
-  --version                       Print the package version
+  --version                       Print the installed version
 
 Options can also be set with HMS_HOST, HMS_PORT, HMS_SQLITE_PATH,
 HMS_POSTGRES_URL, HMS_WAREHOUSE, HMS_TLS_CERT, HMS_TLS_KEY, HMS_TLS_CA,

@@ -1,5 +1,9 @@
 # Deployment and integration
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
+[Metadata storage](#metadata-storage) · [Retention](#retention) · [Listener and authentication](#listener-and-authentication) · [Programmatic configuration](#programmatic-configuration) · [Warehouse operations](#warehouse-operations) · [Message limits](#message-limits) · [WebHDFS](#webhdfs) · [Additional integrations](#additional-integrations) · [CLI configuration](#cli-configuration)
+
 ## Metadata storage
 
 SQLite is ready for local use. Set `--sqlite` to the metadata file and `--warehouse` to the warehouse root.

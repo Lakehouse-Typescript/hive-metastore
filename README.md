@@ -6,7 +6,7 @@ Node.js 22.15+ · [`hive-metastore` on npm](https://www.npmjs.com/package/hive-m
 
 ## Quick start
 
-In a fresh directory, start a SQLite metastore on `127.0.0.1:9083`.
+Create a managed table and list its daily partition. In a fresh directory, start a SQLite metastore on `127.0.0.1:9083`.
 
 ~~~sh
 npm install hive-metastore
@@ -48,13 +48,24 @@ In a second terminal, run `node events.mjs`. The first line gives the table loca
 
 ## Command line
 
-Use `npx hive-metastore --help` for options and `npx hive-metastore --version` to check the installed version.
+Run `npx hive-metastore --help` to see available options. Run `npx hive-metastore --version` to check the installed version.
 
 The SQLite file holds catalog records and the warehouse directory holds table data. Keep both paths when you restart the metastore so the client can open the same tables.
 
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `hive-metastore` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `hive-metastore`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `hive-metastore` from that project.
 
 ```sh
 npm install

@@ -1,6 +1,6 @@
 # Apache Hive Metastore configuration and Thrift examples
 
-[Project overview and quick start](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Features](FEATURES.md)
 
 - [Shared metastore](#shared-metastore)
 - [TypeScript client](#typescript-client)
@@ -161,8 +161,7 @@ its backing store.
 
 Import `isMetastoreError` from `hive-metastore` or `hive-metastore/errors`.
 `isMetastoreError(error, 'NoSuchObjectException')` narrows `error.type` to
-`'NoSuchObjectException'`. Pass several values to match any of them, or just
-`error` to match the class.
+`'NoSuchObjectException'`. Pass `error` alone to match the class. Pass several values to match any one of them.
 
 ## Development
 

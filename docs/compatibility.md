@@ -1,5 +1,9 @@
 # Compatibility
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
+[Interface](#interface) · [Metadata services](#metadata-services) · [Names, locations, and filters](#names-locations-and-filters) · [Hive client behavior](#hive-client-behavior) · [Integration points](#integration-points) · [Reference material](#reference-material)
+
 ## Interface
 
 The bundled IDL comes from Apache Hive 4.1.0 and Hive 3.1.3. The service registers every method in the combined interface. The generated TypeScript types and protocol schema are checked in under `src/generated`.

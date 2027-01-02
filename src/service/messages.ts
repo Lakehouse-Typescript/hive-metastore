@@ -1,6 +1,6 @@
 import type { StructValue } from '../protocol/schema-types.js';
 import { thriftJson } from '../protocol/thrift-json.js';
-import { array, long, object, text } from './common.js';
+import { array, long, object, text } from './message-values.js';
 
 function jsonObject(type: string, value: unknown): string | undefined {
   return value ? thriftJson(type, object(value)) : undefined;

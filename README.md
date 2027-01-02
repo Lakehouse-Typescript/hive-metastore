@@ -1,4 +1,4 @@
-# Hive Metastore
+# Hive Metastore - TypeScript client and Thrift server for Apache Hive
 
 Manage Apache Hive databases, schemas and partitions in Node.js with a typed Thrift client. The server handles Hive 3.1.3 and 4.1.0 requests. Use SQLite for a local metastore or PostgreSQL to share metadata across servers.
 

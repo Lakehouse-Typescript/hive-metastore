@@ -5,38 +5,15 @@ import { type Effect, effectTouches, pendingEffects, performEffect } from './eff
 import { notificationMessage } from './messages.js';
 import type { DelegationTokenProvider } from './administration.js';
 import { MetastoreError } from '../error-definitions.js';
-
+import { fail, object, text } from './message-values.js';
+export { fail, object, text, array, long } from './message-values.js';
 
 export { MetastoreError } from '../error-definitions.js';
 
 export class CommittedFailure extends MetastoreError {}
 
-export function fail(type: string, message: string): never {
-  throw new MetastoreError(type, message);
-}
-
-export function object(value: unknown): StructValue {
-  if (!value || typeof value !== 'object' || Array.isArray(value) || value instanceof Uint8Array) {
-    return fail('InvalidObjectException', 'Expected a metadata object');
-  }
-  return value as StructValue;
-}
-
-export function text(value: unknown, fallback = ''): string {
-  return typeof value === 'string' ? value : fallback;
-}
-
-export function array<T = unknown>(value: unknown): T[] {
-  return Array.isArray(value) ? value as T[] : [];
-}
-
 export function integer(value: unknown, fallback = 0): number {
   return typeof value === 'number' && Number.isSafeInteger(value) ? value : fallback;
-}
-
-export function long(value: unknown, fallback = 0n): bigint {
-  if (typeof value === 'bigint') return value;
-  return typeof value === 'number' && Number.isSafeInteger(value) ? BigInt(value) : fallback;
 }
 
 /** Hive compares object names after trimming and lowercasing them. */

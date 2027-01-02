@@ -1,7 +1,7 @@
 import type { StructValue } from '../protocol/schema-types.js';
 import { array, fail, integer, key, long, object, register, type Registry, type ServiceContext, text } from './common.js';
 import { readStats } from './statistics.js';
-import { pruneCompactedWrites } from './transactions.js';
+import { pruneCompactedWrites } from './compaction-cleanup.js';
 
 const states: Record<string, string> = {
   i: 'initiated', w: 'working', r: 'ready for cleaning', s: 'succeeded',
